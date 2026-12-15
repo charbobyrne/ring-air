@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ring AIR – signal test</title>
+<title>Ring AIR</title>
 <style>
   :root { color-scheme: light dark; --accent: #6b4fd8; }
   body { font: 16px/1.45 system-ui, -apple-system, sans-serif; margin: 0; padding: 16px; max-width: 640px; margin-inline: auto; }
@@ -27,13 +27,31 @@
   table { border-collapse: collapse; font-size: .8rem; white-space: nowrap; }
   th, td { padding: 4px 8px; border-bottom: 1px solid #8884; text-align: right; }
   th { opacity: .7; font-weight: 500; }
+  /* Charts: dataviz reference palette, series slot 1 (blue), light/dark steps */
+  .viz { --series-1: #257de0; --grid: #e5e5e5; --text-2: #666; --surface: #fff; }
+  @media (prefers-color-scheme: dark) { .viz { --series-1: #338ced; --grid: #333; --text-2: #9c9c9c; --surface: #191919; } }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 8px; margin-bottom: 16px; }
+  .tile { border: 1px solid #8884; border-radius: 10px; padding: 10px; }
+  .tile .v { font-size: 1.4rem; font-weight: 600; }
+  .tile .l { font-size: .75rem; opacity: .7; }
+  .tile .s { font-size: .7rem; opacity: .6; }
+  .chart { position: relative; margin-bottom: 18px; }
+  .chart h3 { font-size: .9rem; font-weight: 600; margin: 0 0 2px; }
+  .chart .unit { font-weight: 400; opacity: .7; }
+  .chart svg { width: 100%; height: auto; display: block; touch-action: pan-y; }
+  .chart .tip { position: absolute; pointer-events: none; background: CanvasText; color: Canvas; font-size: .75rem; padding: 4px 8px; border-radius: 6px; white-space: nowrap; transform: translate(-50%, -100%); }
+  .chart .empty { font-size: .8rem; opacity: .6; padding: 8px 0; }
+  .seg button { padding: 8px 12px; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+  details { margin-bottom: 16px; }
+  summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
   #confirmBox { position: fixed; inset: 0; background: #0009; display: flex; align-items: center; justify-content: center; padding: 16px; }
   #confirmBox[hidden] { display: none; }
   #confirmBox .panel { background: Canvas; color: CanvasText; border-radius: 14px; padding: 18px; max-width: 420px; white-space: pre-wrap; }
 </style>
 </head>
 <body>
-<h1>Ring AIR – signal test</h1>
+<h1>Ring AIR</h1>
 <p class="sub">The only commands this page can send are four read-only queries (05, 07, 08, 04), plus "set ring time" (02) after you confirm it. Nothing is sent unless you tap a button.</p>
 
 <div class="row">
@@ -51,6 +69,23 @@
 
 <p class="sub" id="live">Live updates: off</p>
 
+<h2>Your data</h2>
+<div class="row">
+  <button id="sync" class="q" disabled>Sync now</button>
+  <button id="exportCsv" class="secondary">Export CSV</button>
+</div>
+<p class="sub" id="syncStatus">Connect, then tap Sync to download new records. They are saved on this phone only.</p>
+<div class="row seg" id="range">
+  <button class="secondary" data-h="24" aria-pressed="true">24 h</button>
+  <button class="secondary" data-h="72" aria-pressed="false">3 days</button>
+  <button class="secondary" data-h="168" aria-pressed="false">7 days</button>
+  <button class="secondary" data-h="0" aria-pressed="false">All</button>
+</div>
+<div class="tiles" id="tiles"></div>
+<div class="viz" id="charts"></div>
+
+<details>
+<summary>Diagnostics</summary>
 <dl id="info">
   <dt>Name</dt><dd id="i-name">–</dd>
   <dt>Model</dt><dd id="i-model">–</dd>
@@ -83,6 +118,7 @@
   <tbody></tbody>
 </table></div>
 <p class="sub" id="realnote">*Real time = ring time corrected by the ring's clock error. Tap "Ring time (05)" to measure it.</p>
+</details>
 
 <div id="log"></div>
 
@@ -381,7 +417,8 @@ function onResponse(v) {
   const op = v.byteLength ? v.getUint8(0) : -1;
   const res = v.byteLength > 1 ? v.getUint8(1) : -1;
   const ok = crcOk(v);
-  log(`← ${hex(v)}  (op 0x${op.toString(16).padStart(2, '0')}, ${RESULT[res] || 'result 0x' + res.toString(16)}, ${v.byteLength} bytes${ok === false ? ', CRC MISMATCH' : ''})`, ok === false ? 'warn' : '');
+  const hx = hex(v);
+  log(`← ${quietLog && hx.length > 60 ? hx.slice(0, 60) + '…' : hx}  (op 0x${op.toString(16).padStart(2, '0')}, ${RESULT[res] || 'result 0x' + res.toString(16)}, ${v.byteLength} bytes${ok === false ? ', CRC MISMATCH' : ''})`, ok === false ? 'warn' : '');
   if (ok === false) log('Packet failed its checksum: not decoding it. Try the query again.', 'warn');
   else try { decodeResponse(op, res, v); } catch (e) { log(`Decode error: ${errText(e)}`, 'warn'); }
   if (waiter && waiter.op === op) waiter.got(v);
@@ -427,18 +464,44 @@ function refreshRealTimes() {
   document.querySelectorAll('#records tbody tr').forEach(tr => tr.children[2].textContent = realTime(+tr.dataset.t, +tr.dataset.idx));
 }
 
-function addRecord(d) {
+// One 32-byte record (Gadgetbridge layout, confirmed on fw 02.00.96.00).
+// Zero / 0xFF readings mean "no reading" and become null.
+function parseRecord(d) {
   const idx = d.getUint16(30, true);
-  lastRecordIndex = idx;
-  const t = d.getUint32(0, true);
-  const type = d.getUint8(7);
-  const f = x => Number.isFinite(x) ? x.toFixed(2) : '?';
+  const ringT = d.getUint32(0, true);
+  const off = offsetFor(idx);
+  const nz = x => x === 0 ? null : x;
   const spo2 = d.getUint8(6);
   const sb = d.getUint8(28);   // Gadgetbridge: stress = byte28 * 100 / 255, 0 = none
-  const stress = sb ? Math.round(sb * 100 / 255) : '–';
-  const cells = [idx, new Date(t * 1000).toLocaleString(), realTime(t, idx), d.getUint8(4), d.getUint8(5),
-    spo2 === 0xff ? '–' : spo2, TYPES[type] || type, f(d.getFloat32(12, true)), f(d.getFloat32(16, true)),
-    d.getUint16(24, true), d.getUint16(26, true), stress];
+  const type = d.getUint8(7);
+  // Types 10 (idle/charging, seen on fw 02.00.96) and 100 (not worn) read room
+  // temperature, not skin, so they get no skin temperature.
+  const worn = type !== 10 && type !== 100;
+  const temp = x => worn && Number.isFinite(x) && x > 0 && x < 60 ? Math.round(x * 100) / 100 : null;
+  return {
+    idx, ringT, realT: off == null ? null : ringT + off,
+    hr: nz(d.getUint8(4)), hrv: nz(d.getUint8(5)),
+    spo2: spo2 === 0 || spo2 === 0xff || spo2 > 100 ? null : spo2,
+    type,
+    skinMax: temp(d.getFloat32(12, true)), skinMin: temp(d.getFloat32(16, true)),
+    activity: d.getUint16(24, true), steps: d.getUint16(26, true),
+    stress: sb ? Math.round(sb * 100 / 255) : null,
+    raw: hex(d),
+  };
+}
+
+let recordSink = null;
+let quietLog = false;    // shorten long packet dumps while syncing   // set by sync() to collect the records of one batch
+
+function addRecord(d) {
+  const r = parseRecord(d);
+  if (recordSink) recordSink.push(r);
+  const { idx, ringT: t } = r;
+  lastRecordIndex = idx;
+  const dash = x => x == null ? '–' : x;
+  const f = x => x == null ? '–' : x.toFixed(2);
+  const cells = [idx, new Date(t * 1000).toLocaleString(), realTime(t, idx), dash(r.hr), dash(r.hrv),
+    dash(r.spo2), TYPES[r.type] || r.type, f(r.skinMax), f(r.skinMin), r.activity, r.steps, dash(r.stress)];
   const tr = document.createElement('tr');
   for (const c of cells) { const td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }
   const tb = $('records').querySelector('tbody');
@@ -446,6 +509,7 @@ function addRecord(d) {
   tr.dataset.idx = idx;
   tr.dataset.t = t;
   if (old) old.replaceWith(tr); else tb.appendChild(tr);
+  while (tb.rows.length > 100) tb.deleteRow(0);   // keep the diagnostics table short
   $('records').hidden = false;
 }
 
@@ -468,7 +532,12 @@ async function sendQuery(bytes, quietMs, token) {
     const done = new Promise(resolve => { finish = () => { waiter = null; resolve(); }; });
     // Register before writing (a reply can beat the write's completion), but only
     // start the no-reply clock once the write has finished: Bluefy's first write is slow.
-    waiter = { op, got() { count++; clearTimeout(timer); timer = setTimeout(finish, quietMs); } };
+    waiter = { op, got(v) {
+      count++; clearTimeout(timer);
+      // 04 batches end with a non-OK result (0x13 end of batch, 0x0f none newer): stop waiting.
+      const endOfBatch = op === 0x04 && v.byteLength > 1 && v.getUint8(1) !== 0x00;
+      timer = setTimeout(finish, endOfBatch ? 50 : quietMs);
+    } };
     const t0 = performance.now();
     if (cmdWrite.properties.writeWithoutResponse && cmdWrite.writeValueWithoutResponse) await cmdWrite.writeValueWithoutResponse(pkt);
     else if (cmdWrite.writeValueWithResponse) await cmdWrite.writeValueWithResponse(pkt);
@@ -533,6 +602,282 @@ async function setRingTime() {
   }
 }
 
+// ---------- Storage (IndexedDB, on this phone only) ----------
+function ringKey() {
+  if (device && device.name) return device.name;
+  try { return localStorage.getItem('lastRing'); } catch (_) { return null; }
+}
+function openDB(name) {
+  return new Promise((resolve, reject) => {
+    const rq = indexedDB.open(`ringair:${name}`, 1);
+    rq.onupgradeneeded = () => rq.result.createObjectStore('records', { keyPath: 'idx' });
+    rq.onsuccess = () => resolve(rq.result);
+    rq.onerror = () => reject(rq.error);
+  });
+}
+async function dbAll(name) {
+  const db = await openDB(name);
+  return new Promise((resolve, reject) => {
+    const rq = db.transaction('records').objectStore('records').getAll();
+    rq.onsuccess = () => resolve(rq.result);
+    rq.onerror = () => reject(rq.error);
+  });
+}
+async function dbPut(name, recs) {
+  const db = await openDB(name);
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('records', 'readwrite');
+    const st = tx.objectStore('records');
+    for (const r of recs) st.put(r);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function dbMaxIdx(name) {
+  const db = await openDB(name);
+  return new Promise((resolve, reject) => {
+    const rq = db.transaction('records').objectStore('records').openCursor(null, 'prev');
+    rq.onsuccess = () => resolve(rq.result ? rq.result.key : null);
+    rq.onerror = () => reject(rq.error);
+  });
+}
+
+// ---------- Sync: download every record newer than what is stored ----------
+let syncing = false;
+async function sync() {
+  if (syncing || busy) return;
+  if (!device || !device.gatt.connected) { $('syncStatus').textContent = 'Connect to the ring first.'; return; }
+  syncing = true;
+  $('sync').disabled = true;
+  const name = device.name || 'unknown';
+  try { localStorage.setItem('lastRing', name); } catch (_) {}
+  try {
+    clockOffset = null; newestIdx = null;
+    await sendQuery([0x05], 800);
+    await sendQuery([0x08], 800);
+    if (clockOffset == null || newestIdx == null) { $('syncStatus').textContent = 'Could not read the ring clock or newest index. Try again.'; return; }
+    if (Math.abs(clockOffset) > 300) log('The ring clock is off by more than 5 min; times are corrected, but consider "Set ring time".', 'warn');
+    const stored = await dbMaxIdx(name);
+    const segs = loadSegments();
+    let start;
+    if (stored != null && stored <= newestIdx) start = stored + 1;
+    else if (stored != null) { log(`Ring's newest record (${newestIdx}) is below the stored one (${stored}); it may have been reset. Syncing its last 24 h.`, 'warn'); start = Math.max(0, newestIdx - 239); }
+    else if (segs.length) start = segs[segs.length - 1].upToIndex + 1;   // first sync: only records after the clock was set
+    else start = Math.max(0, newestIdx - 239);                           // otherwise the last ~24 h
+    if (start > newestIdx) { $('syncStatus').textContent = `Up to date (newest record ${newestIdx}). Last checked ${new Date().toLocaleTimeString()}.`; return; }
+    const total = newestIdx - start + 1;
+    let saved = 0, batches = 0;
+    quietLog = true;
+    log(`Syncing records ${start}–${newestIdx} (${total})…`);
+    while (start <= newestIdx && batches < 3000 && device.gatt.connected) {
+      recordSink = [];
+      await query04(start);
+      const got = recordSink.filter(r => r.idx >= start && r.idx <= newestIdx);
+      recordSink = null;
+      if (!got.length) break;
+      await dbPut(name, got);
+      saved += got.length;
+      batches++;
+      start = Math.max(...got.map(r => r.idx)) + 1;
+      $('syncStatus').textContent = `Syncing… ${saved} of ${total} records`;
+    }
+    $('syncStatus').textContent = `Saved ${saved} new record${saved === 1 ? '' : 's'} (up to ${start - 1}). ${new Date().toLocaleTimeString()}`;
+    log(`Sync done: ${saved} records saved.`);
+  } catch (e) {
+    log(`Sync failed: ${errText(e)}`, 'warn');
+    $('syncStatus').textContent = 'Sync failed; see the log in Diagnostics.';
+  } finally {
+    recordSink = null; quietLog = false; syncing = false;
+    $('sync').disabled = !(device && device.gatt.connected);
+    await renderDashboard();
+  }
+}
+
+// ---------- Dashboard ----------
+let rangeH = 24;
+const fmtClock = ms => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const fmtDay = ms => new Date(ms).toLocaleDateString([], { month: 'short', day: 'numeric' });
+const fmtWhen = ms => `${fmtDay(ms)} ${fmtClock(ms)}`;
+function ago(ms) {
+  const m = Math.round((Date.now() - ms) / 60000);
+  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
+}
+
+async function renderDashboard() {
+  const name = ringKey();
+  let recs = [];
+  if (name) { try { recs = await dbAll(name); } catch (e) { log(`Could not read saved data: ${errText(e)}`, 'warn'); } }
+  recs = recs.filter(r => r.realT != null).sort((a, b) => a.realT - b.realT);
+  const now = Date.now();
+  const from = rangeH ? now - rangeH * 3600e3 : (recs.length ? recs[0].realT * 1000 : now - 24 * 3600e3);
+  const win = recs.filter(r => r.realT * 1000 >= from);
+
+  // Tiles: latest reading of each metric in the whole store, steps since midnight.
+  const latest = k => { for (let i = recs.length - 1; i >= 0; i--) if (recs[i][k] != null) return recs[i]; return null; };
+  const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+  const stepsToday = recs.filter(r => r.realT * 1000 >= midnight).reduce((a, r) => a + (r.steps || 0), 0);
+  const tile = (label, rec, k, unit, digits = 0) => {
+    const v = rec ? rec[k].toFixed(digits) : '–';
+    return `<div class="tile"><div class="v">${v}${rec ? ` <small>${unit}</small>` : ''}</div><div class="l">${label}</div><div class="s">${rec ? ago(rec.realT * 1000) : 'no reading yet'}</div></div>`;
+  };
+  $('tiles').innerHTML =
+    tile('Heart rate', latest('hr'), 'hr', 'bpm') +
+    tile('HRV', latest('hrv'), 'hrv', 'ms') +
+    tile('SpO2', latest('spo2'), 'spo2', '%') +
+    tile('Skin temp', latest('skinMax'), 'skinMax', '°C', 1) +
+    `<div class="tile"><div class="v">${stepsToday}</div><div class="l">Steps today</div><div class="s">${recs.length ? `${recs.length} records saved` : 'no records yet'}</div></div>`;
+
+  const charts = $('charts');
+  charts.innerHTML = '';
+  if (!recs.length) { charts.innerHTML = '<p class="sub">No saved data yet. Wear the ring, then connect and tap Sync.</p>'; return; }
+  const pts = k => win.filter(r => r[k] != null).map(r => ({ t: r.realT * 1000, v: r[k] }));
+  lineChart(charts, 'Heart rate', 'bpm', pts('hr'), from, now, 0);
+  lineChart(charts, 'Heart rate variability', 'ms', pts('hrv'), from, now, 0);
+  lineChart(charts, 'Blood oxygen (SpO2)', '%', pts('spo2'), from, now, 0);
+  lineChart(charts, 'Skin temperature', '°C', pts('skinMax'), from, now, 1);
+  stepsChart(charts, win, from, now);
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const W = 600, H = 150, ML = 40, MR = 10, MT = 10, MB = 22;
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(SVG_NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function niceTicks(lo, hi, n = 3) {
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const raw = (hi - lo) / n, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= raw);
+  const a = Math.floor(lo / step) * step, b = Math.ceil(hi / step) * step;
+  const t = []; for (let v = a; v <= b + step / 2; v += step) t.push(+v.toFixed(6));
+  return t;
+}
+function chartFrame(parent, title, unit, from, to, yTicks) {
+  const box = document.createElement('div'); box.className = 'chart';
+  box.innerHTML = `<h3>${title} <span class="unit">${unit}</span></h3>`;
+  parent.appendChild(box);
+  const svg = el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${title} chart` }, box);
+  const x = t => ML + (t - from) / (to - from) * (W - ML - MR);
+  const y0 = yTicks[0], y1 = yTicks[yTicks.length - 1];
+  const y = v => MT + (1 - (v - y0) / (y1 - y0)) * (H - MT - MB);
+  for (const v of yTicks) {
+    el('line', { x1: ML, x2: W - MR, y1: y(v), y2: y(v), stroke: 'var(--grid)', 'stroke-width': 1 }, svg);
+    el('text', { x: ML - 6, y: y(v) + 4, 'text-anchor': 'end', 'font-size': 11, fill: 'var(--text-2)' }, svg).textContent = v;
+  }
+  const span = to - from, multiDay = span > 36 * 3600e3;
+  for (let i = 0; i <= 3; i++) {
+    const t = from + span * i / 3;
+    el('text', { x: x(t), y: H - 6, 'text-anchor': i === 0 ? 'start' : i === 3 ? 'end' : 'middle', 'font-size': 11, fill: 'var(--text-2)' }, svg)
+      .textContent = multiDay ? fmtDay(t) : fmtClock(t);
+  }
+  const tip = document.createElement('div'); tip.className = 'tip'; tip.hidden = true; box.appendChild(tip);
+  return { box, svg, x, y, tip };
+}
+function hoverLayer(f, points, fmt) {
+  const { svg, x, y, tip, box } = f;
+  const cross = el('line', { y1: MT, y2: H - MB, stroke: 'var(--text-2)', 'stroke-width': 1, visibility: 'hidden' }, svg);
+  const dot = el('circle', { r: 5, fill: 'var(--series-1)', stroke: 'var(--surface)', 'stroke-width': 2, visibility: 'hidden' }, svg);
+  const hit = el('rect', { x: ML, y: 0, width: W - ML - MR, height: H, fill: 'transparent' }, svg);
+  const show = ev => {
+    const r = svg.getBoundingClientRect();
+    const sx = (ev.clientX - r.left) * W / r.width;
+    let best = null, bd = Infinity;
+    for (const p of points) { const d = Math.abs(x(p.t) - sx); if (d < bd) { bd = d; best = p; } }
+    if (!best || bd > 30) return hide();
+    const px = x(best.t), py = best.y != null ? best.y : y(best.v);
+    cross.setAttribute('x1', px); cross.setAttribute('x2', px); cross.setAttribute('visibility', 'visible');
+    dot.setAttribute('cx', px); dot.setAttribute('cy', py); dot.setAttribute('visibility', best.y != null ? 'hidden' : 'visible');
+    tip.textContent = fmt(best);
+    tip.style.left = `${Math.min(Math.max(px * r.width / W, 60), r.width - 60)}px`;
+    tip.style.top = `${svg.offsetTop + py * r.height / H - 8}px`;
+    tip.hidden = false;
+  };
+  const hide = () => { cross.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); tip.hidden = true; };
+  hit.addEventListener('pointermove', show);
+  hit.addEventListener('pointerdown', show);
+  hit.addEventListener('pointerleave', hide);
+}
+function lineChart(parent, title, unit, points, from, to, digits) {
+  if (!points.length) {
+    const box = document.createElement('div'); box.className = 'chart';
+    box.innerHTML = `<h3>${title} <span class="unit">${unit}</span></h3><div class="empty">No readings in this period.</div>`;
+    parent.appendChild(box); return;
+  }
+  const vals = points.map(p => p.v);
+  const f = chartFrame(parent, title, unit, from, to, niceTicks(Math.min(...vals), Math.max(...vals)));
+  // Break the line where readings are more than 20 min apart (records come every ~6 min).
+  let d = '', prev = null;
+  const lone = [];
+  points.forEach((p, i) => {
+    const gap = !prev || p.t - prev.t > 20 * 60e3;
+    const nextGap = i === points.length - 1 || points[i + 1].t - p.t > 20 * 60e3;
+    if (gap && nextGap) lone.push(p);
+    d += `${gap ? 'M' : 'L'}${f.x(p.t).toFixed(1)},${f.y(p.v).toFixed(1)}`;
+    prev = p;
+  });
+  el('path', { d, fill: 'none', stroke: 'var(--series-1)', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, f.svg);
+  for (const p of lone) el('circle', { cx: f.x(p.t), cy: f.y(p.v), r: 4, fill: 'var(--series-1)', stroke: 'var(--surface)', 'stroke-width': 2 }, f.svg);
+  hoverLayer(f, points, p => `${p.v.toFixed(digits)} ${unit} · ${fmtWhen(p.t)}`);
+}
+function stepsChart(parent, win, from, to) {
+  const daily = to - from > 3.5 * 86400e3;
+  const bucketMs = daily ? 86400e3 : 3600e3;
+  const start = new Date(from); daily ? start.setHours(0, 0, 0, 0) : start.setMinutes(0, 0, 0);
+  const buckets = [];
+  for (let t = start.getTime(); t < to; t += bucketMs) buckets.push({ t, v: 0 });
+  for (const r of win) {
+    const i = Math.floor((r.realT * 1000 - start.getTime()) / bucketMs);
+    if (buckets[i]) buckets[i].v += r.steps || 0;
+  }
+  const title = daily ? 'Steps per day' : 'Steps per hour';
+  if (!buckets.some(b => b.v)) {
+    const box = document.createElement('div'); box.className = 'chart';
+    box.innerHTML = `<h3>${title}</h3><div class="empty">No steps recorded in this period.</div>`;
+    parent.appendChild(box); return;
+  }
+  const f = chartFrame(parent, title, '', start.getTime(), to, niceTicks(0, Math.max(...buckets.map(b => b.v))));
+  const slot = f.x(start.getTime() + bucketMs) - f.x(start.getTime());
+  const bw = Math.max(1, Math.min(24, slot - 2));
+  const base = f.y(0);
+  for (const b of buckets) {
+    if (!b.v) continue;
+    const cx = f.x(b.t + bucketMs / 2), top = f.y(b.v), r = Math.min(4, bw / 2, base - top);
+    const l = cx - bw / 2, rr = cx + bw / 2;
+    el('path', { d: `M${l},${base}V${top + r}Q${l},${top} ${l + r},${top}H${rr - r}Q${rr},${top} ${rr},${top + r}V${base}Z`, fill: 'var(--series-1)' }, f.svg);
+    b.y = top;
+  }
+  hoverLayer({ ...f, x: t => f.x(t + bucketMs / 2) }, buckets.filter(b => b.v), b =>
+    `${b.v} steps · ${daily ? fmtDay(b.t) : `${fmtDay(b.t)} ${fmtClock(b.t)}–${fmtClock(b.t + bucketMs)}`}`);
+}
+
+// ---------- CSV export ----------
+async function exportCsv() {
+  const name = ringKey();
+  if (!name) { $('syncStatus').textContent = 'Nothing saved yet.'; return; }
+  const recs = (await dbAll(name)).sort((a, b) => a.idx - b.idx);
+  if (!recs.length) { $('syncStatus').textContent = 'Nothing saved yet.'; return; }
+  const cols = ['idx', 'realTime', 'ringTime', 'hr', 'hrv', 'spo2', 'type', 'skinMax', 'skinMin', 'activity', 'steps', 'stress', 'raw'];
+  const iso = s => s == null ? '' : new Date(s * 1000).toISOString();
+  const lines = [cols.join(',')].concat(recs.map(r => [r.idx, iso(r.realT), iso(r.ringT), r.hr, r.hrv, r.spo2, r.type, r.skinMax, r.skinMin, r.activity, r.steps, r.stress, r.raw]
+    .map(v => v == null ? '' : String(v)).join(',')));
+  const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = `${name}-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+$('sync').onclick = sync;
+$('exportCsv').onclick = () => exportCsv().catch(e => log(`Export failed: ${errText(e)}`, 'warn'));
+$('range').onclick = ev => {
+  const b = ev.target.closest('button'); if (!b) return;
+  rangeH = +b.dataset.h;
+  for (const x of $('range').children) x.setAttribute('aria-pressed', String(x === b));
+  renderDashboard();
+};
+
 $('setTime').onclick = setRingTime;
 $('q05').onclick = () => sendQuery([0x05], 800);
 $('q07').onclick = () => sendQuery([0x07], 800);
@@ -555,6 +900,7 @@ if (bt && bt.getAvailability) {
     .catch(e => log(`Could not check Bluetooth availability: ${errText(e)}`));
 }
 log(`Browser: ${navigator.userAgent}`);
+renderDashboard();
 if (!window.isSecureContext) log('Page is not HTTPS: Bluetooth will be blocked. Host it on GitHub Pages.', 'warn');
 </script>
 </body>

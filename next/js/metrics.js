@@ -230,3 +230,47 @@ export function insights(nights, days) {
 }
 
 export const fmtH = ms => { const m = Math.round(ms / 60000); return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`; };
+
+// ---------- Weekly summary (calendar weeks, Monday start) ----------
+export const weekStart = ms => { const d = new Date(startOfDay(ms)); d.setDate(d.getDate() - (d.getDay() + 6) % 7); return d.getTime(); };
+export const addDays = (ms, n) => { const d = new Date(ms); d.setDate(d.getDate() + n); return d.getTime(); };
+
+export function weekSummary(nights, scores, days, startMs, stepGoal) {
+  const end = addDays(startMs, 7), now = Date.now();
+  const idx = nights.map((_, i) => i).filter(i => nights[i].morningMs >= startMs && nights[i].morningMs < end);
+  const ns = idx.map(i => nights[i]).filter(n => n.found && n.complete !== false);
+  const sc = idx.map(i => scores[i]).filter(Boolean).map(s => s.score);
+  // Only finished days count, so a half-day of steps never drags the average down.
+  const ds = days.filter(d => d.start >= startMs && d.start < end && d.records > 0 && addDays(d.start, 1) <= now);
+  const avgOf = (arr, k) => { const v = arr.map(x => x[k]).filter(x => x != null); return v.length ? mean(v) : null; };
+  let best = null;
+  for (const n of ns) if (!best || n.asleepMs > best.asleepMs) best = n;
+  // Bedtime spread: minutes after noon, so 11 PM and 1 AM sit next to each other.
+  const onsets = ns.map(n => { const d = new Date(n.onset); let m = d.getHours() * 60 + d.getMinutes(); if (m < 12 * 60) m += 1440; return m; });
+  let elapsed = 0;
+  for (let t = startMs; t < end && t <= now; t = addDays(t, 1)) elapsed++;
+  return {
+    start: startMs, end, elapsedDays: elapsed, complete: end <= now,
+    nights: ns.length, asleepMs: avgOf(ns, 'asleepMs'), rhr: avgOf(ns, 'rhr'), hrv: avgOf(ns, 'hrv'),
+    efficiency: avgOf(ns, 'efficiency'), readiness: sc.length ? mean(sc) : null,
+    steps: ds.length ? mean(ds.map(d => d.steps)) : null, daysWithData: ds.length,
+    goalDays: ds.filter(d => d.steps >= stepGoal).length,
+    wornH: ds.reduce((a, d) => a + d.wornH, 0),
+    best, bedSpread: onsets.length >= 3 ? Math.max(...onsets) - Math.min(...onsets) : null,
+  };
+}
+
+// Change vs the previous week, judged against a "meaningful" threshold per metric.
+// better: +1 when higher is better, -1 when lower is better.
+export const WEEK_METRICS = [
+  { key: 'asleepMs', label: 'Sleep', better: 1, min: 15 * 60e3 },
+  { key: 'readiness', label: 'Readiness', better: 1, min: 5 },
+  { key: 'rhr', label: 'Resting HR', better: -1, min: 1.5 },
+  { key: 'hrv', label: 'HRV', better: 1, min: 3 },
+  { key: 'steps', label: 'Steps', better: 1, min: 1000 },
+];
+export function weekDelta(cur, prev, m) {
+  if (cur[m.key] == null || prev?.[m.key] == null) return null;
+  const d = cur[m.key] - prev[m.key];
+  return { d, tone: Math.abs(d) < m.min ? 'same' : Math.sign(d) === m.better ? 'good' : 'notice' };
+}

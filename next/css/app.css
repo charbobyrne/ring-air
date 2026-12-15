@@ -158,6 +158,10 @@ main { max-width: 560px; margin: 0 auto; padding: 4px 16px 24px; }
 .contrib .minibar .mark.notice { background: var(--notice); }
 .word { font-size: .78rem; padding: 2px 8px; border-radius: 999px; background: var(--card-2); color: var(--text-2); font-weight: 600; }
 .word.notice { background: var(--notice-soft); color: var(--notice); }
+.delta { font-weight: 600; }
+.delta.same { color: var(--text-3); font-weight: 500; }
+.delta.good { color: var(--accent); }
+.delta.notice { color: var(--notice); }
 .word.good { background: var(--accent-soft); color: var(--accent); }
 
 /* ---------- Stats ---------- */

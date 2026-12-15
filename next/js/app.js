@@ -16,7 +16,7 @@ const ring = new Ring();
 const S = {
   tab: 'today', demo: false, name: null,
   recs: [], nights: [], days: [], scores: [],
-  sleepIdx: null, trendDays: 30,
+  sleepIdx: null, trendDays: 30, weekOffset: null,
   sync: { phase: 'idle', done: 0, total: 0 },
   stepGoal: store.getPref('stepGoal', 8000),
   theme: store.getPref('theme', 'system'),
@@ -370,6 +370,7 @@ function renderSleep() {
 function renderTrends() {
   const el = $('screen-trends'); el.innerHTML = '';
   const wrap = node('<div class="stack"></div>'); el.appendChild(wrap);
+  if (S.recs.length) wrap.appendChild(weekCard());
   const seg = node(h`<div class="seg" role="group" aria-label="Range">${[7, 30, 90].map(d => `<button data-d="${d}" aria-pressed="${S.trendDays === d}">${d === 7 ? 'Week' : d === 30 ? 'Month' : '3 months'}</button>`).join('')}</div>`);
   seg.addEventListener('click', e => { const b = e.target.closest('[data-d]'); if (b) { S.trendDays = +b.dataset.d; renderTrends(); } });
   wrap.appendChild(seg);
@@ -424,6 +425,85 @@ function renderTrends() {
     C.barChart({ bars: st, from, to, bucketMs: 86400e3, goal: S.stepGoal, aria: `Steps per day, average ${avg}`, fmtTip: b => `<b>${b.v.toLocaleString()}</b> steps · ${C.fmtDay(b.t)}${b.dim ? ' (worn under 12 h)' : ''}` }),
     C.dataTable('Steps', ['Day', 'Steps', 'Worn'], S.days.filter(d => d.start >= from).reverse().map(d => [C.fmtDay(d.start), d.steps.toLocaleString(), `${d.wornH.toFixed(1)} h`])),
     'Faded bars: days the ring was worn under 12 hours.');
+}
+
+// ---------- Weekly summary ----------
+function weekCard() {
+  const thisWeek = M.weekStart(Date.now());
+  const firstWeek = M.weekStart(S.recs[0].ms);
+  const maxBack = Math.round((thisWeek - firstWeek) / (7 * 86400e3));
+  const enough = w => w && (w.nights >= 3 || w.daysWithData >= 3);
+  // Open on last week until this week has enough to say something.
+  if (S.weekOffset == null) S.weekOffset = !enough(M.weekSummary(S.nights, S.scores, S.days, thisWeek, S.stepGoal)) && maxBack >= 1 ? 1 : 0;
+  S.weekOffset = Math.max(0, Math.min(S.weekOffset, maxBack));
+  const start = M.addDays(thisWeek, -7 * S.weekOffset);
+  const cur = M.weekSummary(S.nights, S.scores, S.days, start, S.stepGoal);
+  const prevStart = M.addDays(start, -7);
+  const prev = prevStart >= firstWeek ? M.weekSummary(S.nights, S.scores, S.days, prevStart, S.stepGoal) : null;
+  const hasPrev = enough(prev) && enough(cur);
+  const range = `${C.fmtDay(start)} – ${C.fmtDay(M.addDays(cur.end, -1))}`;
+  const title = S.weekOffset === 0 ? 'This week' : S.weekOffset === 1 ? 'Last week' : `Week of ${C.fmtDay(start)}`;
+
+  const fmt = {
+    asleepMs: v => fmtH(v), readiness: v => Math.round(v), rhr: v => `${Math.round(v)} <small>bpm</small>`,
+    hrv: v => `${Math.round(v)} <small>ms</small>`, steps: v => Math.round(v).toLocaleString(),
+  };
+  const fmtD = {
+    asleepMs: d => `${d > 0 ? '+' : '−'}${Math.round(Math.abs(d) / 60e3)} min`, readiness: d => `${d > 0 ? '+' : '−'}${Math.round(Math.abs(d))}`,
+    rhr: d => `${d > 0 ? '+' : '−'}${Math.abs(d).toFixed(1)} bpm`, hrv: d => `${d > 0 ? '+' : '−'}${Math.round(Math.abs(d))} ms`,
+    steps: d => `${d > 0 ? '+' : '−'}${Math.round(Math.abs(d)).toLocaleString()}`,
+  };
+  const sub = { asleepMs: 'avg asleep', readiness: 'avg readiness', rhr: 'avg resting HR', hrv: 'avg HRV', steps: 'avg steps/day' };
+
+  // Headline: the biggest meaningful changes, in plain words.
+  let headline;
+  const changes = hasPrev ? M.WEEK_METRICS.map(m => ({ m, x: M.weekDelta(cur, prev, m) })).filter(c => c.x && c.x.tone !== 'same') : [];
+  const phrase = ({ m, x }) => ({
+    asleepMs: `you slept ${Math.round(Math.abs(x.d) / 60e3)} min ${x.d > 0 ? 'more' : 'less'} a night`,
+    readiness: `readiness averaged ${Math.round(Math.abs(x.d))} points ${x.d > 0 ? 'higher' : 'lower'}`,
+    rhr: `resting HR was ${Math.abs(x.d).toFixed(1)} bpm ${x.d > 0 ? 'higher' : 'lower'}`,
+    hrv: `HRV was ${Math.round(Math.abs(x.d))} ms ${x.d > 0 ? 'higher' : 'lower'}`,
+    steps: `you averaged ${Math.round(Math.abs(x.d)).toLocaleString()} ${x.d > 0 ? 'more' : 'fewer'} steps a day`,
+  }[m.key]);
+  if (!cur.nights && !cur.daysWithData) headline = 'No data this week yet.';
+  else if (!enough(cur)) headline = cur.complete
+    ? `Only ${cur.nights} night${cur.nights === 1 ? '' : 's'} tracked this week: not enough to compare.`
+    : `Too early to compare: ${cur.nights} night${cur.nights === 1 ? '' : 's'} tracked so far.`;
+  else if (!enough(prev)) headline = 'Your first tracked week. Next week will be compared with this one.';
+  else if (!changes.length) headline = 'A steady week: everything stayed close to the week before.';
+  else {
+    const top = changes.slice(0, 2).map(phrase);
+    const t = top.join(', and ');
+    headline = `Compared with the week before, ${t}.`;
+  }
+  if (!cur.complete && S.weekOffset === 0 && cur.nights + cur.daysWithData) headline += ` (${cur.elapsedDays} of 7 days so far.)`;
+
+  const c = node(h`<div class="card week" aria-label="Weekly summary, ${esc(title)}">
+    <div class="picker" style="margin:0 0 6px"><button class="round-btn" data-w="1" aria-label="Previous week" ${S.weekOffset >= maxBack ? 'disabled' : ''}>‹</button>
+      <div class="t"><b>${esc(title)}</b><span>${range}</span></div>
+      <button class="round-btn" data-w="-1" aria-label="Next week" ${S.weekOffset === 0 ? 'disabled' : ''}>›</button></div>
+    <p class="verdict" style="margin:4px 0 14px">${esc(headline)}</p>
+    <div class="stats"></div>
+    <ul class="list week-facts" style="margin-top:10px"></ul></div>`);
+  c.querySelector('.picker').addEventListener('click', e => { const b = e.target.closest('[data-w]'); if (b && !b.disabled) { S.weekOffset += +b.dataset.w; renderTrends(); } });
+  const grid = c.querySelector('.stats');
+  for (const m of M.WEEK_METRICS) {
+    if (cur[m.key] == null) continue;
+    const x = hasPrev ? M.weekDelta(cur, prev, m) : null;
+    const delta = x ? (x.tone === 'same' ? 'about the same' : `${fmtD[m.key](x.d)} vs week before`) : '';
+    grid.appendChild(node(h`<div class="stat"><div class="v">${fmt[m.key](cur[m.key])}</div><div class="l">${sub[m.key]}</div>
+      ${delta ? `<div class="d"><span class="delta ${x.tone}">${delta}</span></div>` : ''}</div>`));
+  }
+  const facts = [
+    ['Nights tracked', `${cur.nights} of ${cur.complete ? 7 : cur.elapsedDays}`],
+    cur.best && ['Longest night', `${C.fmtWeekday(cur.best.morningMs - 86400e3)} · ${fmtH(cur.best.asleepMs)}`],
+    cur.bedSpread != null && ['Bedtimes', cur.bedSpread <= 60 ? `within ${cur.bedSpread} min` : `spread over ${(cur.bedSpread / 60).toFixed(1)} h`],
+    cur.daysWithData && ['Step goal reached', `${cur.goalDays} of ${cur.daysWithData} days`],
+    cur.daysWithData && ['Ring worn', `${Math.round(cur.wornH)} h · ${(cur.wornH / cur.daysWithData).toFixed(1)} h/day`],
+  ].filter(Boolean);
+  const ul = c.querySelector('.week-facts');
+  for (const [k, v] of facts) ul.appendChild(node(h`<li><span class="k">${k}</span><span class="v">${esc(v)}</span></li>`));
+  return c;
 }
 
 // ---------- RING ----------

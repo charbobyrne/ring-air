@@ -53,7 +53,7 @@ export function demoRecords(days = 14, seed = 7) {
       rec.hrv = Math.round(45 + 30 * depth * q + r() * 8);
       rec.spo2 = Math.round(95 + r() * 3);
       rec.skinMax = +(34.6 + 0.7 * depth + r() * 0.15).toFixed(2); rec.skinMin = +(rec.skinMax - 0.2).toFixed(2);
-      rec.activity = Math.round(r() * 4);
+      rec.activity = Math.round(r() < 0.8 ? r() * 30 : 30 + r() * 45); // like the real ring: mostly low, some twitches
     } else {
       const walk = r() < 0.1;
       rec.type = workout ? 5 : 1;
@@ -61,7 +61,7 @@ export function demoRecords(days = 14, seed = 7) {
       rec.hrv = Math.round(workout ? 18 + r() * 8 : 34 + r() * 18);
       rec.spo2 = r() < 0.3 ? Math.round(96 + r() * 3) : null;
       rec.skinMax = +(33.2 + r() * 0.8).toFixed(2); rec.skinMin = +(rec.skinMax - 0.3).toFixed(2);
-      rec.activity = Math.round(workout ? 120 + r() * 30 : walk ? 60 + r() * 50 : 5 + r() * 30);
+      rec.activity = Math.round(workout || walk ? 150 : r() < 0.85 ? 150 : 90 + r() * 60); // awake reads at the 150 cap
       rec.steps = Math.round(workout ? 450 + r() * 250 : walk ? 150 + r() * 250 : r() * 30);
       rec.stress = r() < 0.5 ? Math.round(20 + r() * 50) : null;
     }

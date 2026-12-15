@@ -14,6 +14,12 @@
 //   skin-temperature deviation and sleep duration. Each contributor's points are shown.
 
 export const STEP_S = 360;            // nominal record spacing
+// Activity (bytes 24–25) is a motion score capped at 150. On the real ring it sits at
+// 150 while awake (even lying in bed using a phone) and mostly 0–60, briefly ~75,
+// while asleep, with steps at 0. Still = no steps and activity at or below STILL_MAX.
+export const STILL_MAX = 80;
+// Active time = a record with a brisk walk's worth of steps (~10 a minute).
+export const ACTIVE_STEPS = 60;
 const MIN = 60;
 
 const median = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
@@ -46,9 +52,12 @@ export function detectNight(recs, morningMs) {
   const win = recs.filter(r => r.ms >= start && r.ms < end);
   if (!win.length) return null;
   // Waking reference HR: median of worn, active-ish records in the day before the window.
+  const still = r => r.worn && (r.steps || 0) === 0 && (r.activity || 0) <= STILL_MAX;
   const dayRef = recs.filter(r => r.ms >= start - 10 * 3600e3 && r.ms < start + 4 * 3600e3 && r.hr != null).map(r => r.hr);
-  const refHR = median(dayRef) ?? median(win.filter(r => r.hr != null).map(r => r.hr));
-  const still = r => r.worn && (r.steps || 0) === 0 && (r.activity || 0) <= 8;
+  // Without enough daytime data, use the awake (non-still) records in the window instead.
+  // Never compare the night with itself: with no awake reference, skip the HR check.
+  const awakeRef = win.filter(r => r.hr != null && !still(r)).map(r => r.hr);
+  const refHR = dayRef.length >= 10 ? median(dayRef) : awakeRef.length >= 3 ? median(awakeRef) : null;
   // Runs of still records; join runs separated by up to ~30 min of restless, worn time
   // (a wake-up in the night), but a not-worn gap over 20 min ends the run.
   const JOIN_MS = 36 * MIN * 1000 + 30e3;
@@ -67,6 +76,13 @@ export function detectNight(recs, morningMs) {
   let best = null;
   for (const run of runs) {
     while (run.recs.length && !still(run.recs[run.recs.length - 1])) run.recs.pop();
+    // A short still bit (under 20 min) after the last wake-up is lying still awake
+    // (e.g. holding the phone), not more sleep: end the night at that wake-up.
+    const lastAwake = run.recs.findLastIndex(r => !still(r));
+    if (lastAwake > 0 && run.recs.length - 1 - lastAwake < 20 / 6) {
+      run.recs.length = lastAwake;
+      while (run.recs.length && !still(run.recs[run.recs.length - 1])) run.recs.pop();
+    }
     const st = run.recs.filter(still);
     const dur = run.recs.length ? run.recs[run.recs.length - 1].ms - run.recs[0].ms + STEP_S * 1000 : 0;
     if (dur < 60 * MIN * 1000) continue;
@@ -76,7 +92,8 @@ export function detectNight(recs, morningMs) {
     if (!hrOk) continue;
     if (!best || st.length > best.st.length) best = { run, st };
   }
-  if (!best) return { morning: dayKey(morningMs), morningMs: startOfDay(morningMs), found: false, complete: Date.now() >= end, coverage: coverage(win, start, end) };
+  if (!best) return { morning: dayKey(morningMs), morningMs: startOfDay(morningMs), found: false, complete: Date.now() >= end, coverage: coverage(win, start, end),
+    wornH: win.filter(r => r.worn).length * STEP_S / 3600 };
   const rs = best.run.recs;
   const onset = rs[0].ms, wake = rs[rs.length - 1].ms + STEP_S * 1000;
   const asleepMs = best.st.length * STEP_S * 1000;
@@ -186,7 +203,7 @@ export function dayStats(recs, dayMs) {
   return {
     key: dayKey(s), start: s,
     steps: day.reduce((a, r) => a + (r.steps || 0), 0),
-    activeMin: worn.filter(r => (r.activity || 0) >= 50).length * STEP_S / 60,
+    activeMin: worn.filter(r => (r.steps || 0) >= ACTIVE_STEPS).length * STEP_S / 60,
     wornH: worn.length * STEP_S / 3600,
     avgHr: worn.length ? Math.round(mean(worn.map(r => r.hr).filter(x => x != null))) : null,
     hourly,

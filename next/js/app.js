@@ -332,7 +332,7 @@ function renderSleep() {
   wrap.appendChild(picker);
 
   if (!n.found) {
-    wrap.appendChild(node(`<div class="card empty"><div class="ic">${icon.moon}</div><h3>No sleep found this night</h3><p>The ring wasn't worn long enough overnight (${Math.round(n.coverage * 100)}% coverage), or there was no still stretch over an hour.</p></div>`));
+    wrap.appendChild(node(`<div class="card empty"><div class="ic">${icon.moon}</div><h3>No sleep found this night</h3><p>${n.wornH ? `The ring was worn for ${n.wornH.toFixed(1)} h between 6 PM and 2 PM, but` : 'The ring has no worn data for this night, so'} no still stretch of an hour or more with a lowered heart rate was found.</p></div>`));
   } else {
     const bR = M.baselineFor(nights, i, 'rhr'), bH = M.baselineFor(nights, i, 'lnHrv'), bT = M.baselineFor(nights, i, 'temp');
     const hr = n.records.filter(r => r.hr != null).map(r => ({ t: r.ms, v: r.hr }));
@@ -465,7 +465,7 @@ function weekCard() {
     hrv: `HRV was ${Math.round(Math.abs(x.d))} ms ${x.d > 0 ? 'higher' : 'lower'}`,
     steps: `you averaged ${Math.round(Math.abs(x.d)).toLocaleString()} ${x.d > 0 ? 'more' : 'fewer'} steps a day`,
   }[m.key]);
-  if (!cur.nights && !cur.daysWithData) headline = 'No data this week yet.';
+  if (!cur.nights && !cur.daysWithData) headline = S.weekOffset === 0 ? 'Nothing to sum up yet. Only finished days count, so today shows up tomorrow.' : 'No data this week.';
   else if (!enough(cur)) headline = cur.complete
     ? `Only ${cur.nights} night${cur.nights === 1 ? '' : 's'} tracked this week: not enough to compare.`
     : `Too early to compare: ${cur.nights} night${cur.nights === 1 ? '' : 's'} tracked so far.`;
@@ -495,7 +495,7 @@ function weekCard() {
       ${delta ? `<div class="d"><span class="delta ${x.tone}">${delta}</span></div>` : ''}</div>`));
   }
   const facts = [
-    ['Nights tracked', `${cur.nights} of ${cur.complete ? 7 : cur.elapsedDays}`],
+    ['Nights tracked', cur.complete ? `${cur.nights} of 7` : `${cur.nights} so far`],
     cur.best && ['Longest night', `${C.fmtWeekday(cur.best.morningMs - 86400e3)} · ${fmtH(cur.best.asleepMs)}`],
     cur.bedSpread != null && ['Bedtimes', cur.bedSpread <= 60 ? `within ${cur.bedSpread} min` : `spread over ${(cur.bedSpread / 60).toFixed(1)} h`],
     cur.daysWithData && ['Step goal reached', `${cur.goalDays} of ${cur.daysWithData} days`],

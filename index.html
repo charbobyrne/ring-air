@@ -382,17 +382,20 @@ async function sendQuery(bytes, quietMs) {
     await getCmdChars();
     const pkt = new Uint8Array(bytes);
     log(`→ ${hex(new DataView(pkt.buffer))}`);
-    let count = 0;
-    const done = new Promise(resolve => {
-      let timer = setTimeout(finish, 5000);           // give up if no reply at all
-      function finish() { waiter = null; resolve(); }
-      waiter = { op, got() { count++; clearTimeout(timer); timer = setTimeout(finish, quietMs); } };
-    });
+    let count = 0, timer = null, finish;
+    const done = new Promise(resolve => { finish = () => { waiter = null; resolve(); }; });
+    // Register before writing (a reply can beat the write's completion), but only
+    // start the no-reply clock once the write has finished: Bluefy's first write is slow.
+    waiter = { op, got() { count++; clearTimeout(timer); timer = setTimeout(finish, quietMs); } };
+    const t0 = performance.now();
     if (cmdWrite.properties.writeWithoutResponse && cmdWrite.writeValueWithoutResponse) await cmdWrite.writeValueWithoutResponse(pkt);
     else if (cmdWrite.writeValueWithResponse) await cmdWrite.writeValueWithResponse(pkt);
     else await cmdWrite.writeValue(pkt);
+    const wms = Math.round(performance.now() - t0);
+    if (wms > 1000) log(`(write took ${(wms / 1000).toFixed(1)} s)`);
+    if (!count) timer = setTimeout(finish, 10000);
     await done;
-    if (!count) log(`No reply to 0x${op.toString(16).padStart(2, '0')} within 5 s.`, 'warn');
+    if (!count) log(`No reply to 0x${op.toString(16).padStart(2, '0')} within 10 s.`, 'warn');
   } catch (e) {
     log(`Query failed: ${errText(e)}`, 'warn');
   } finally {

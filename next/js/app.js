@@ -34,6 +34,11 @@ async function loadData() {
   let raw = [];
   if (S.demo) raw = demoRecords(30);
   else if (S.name) { try { raw = await store.allRecords(S.name); } catch (e) { log(`Could not read saved data: ${errText(e)}`, 'warn'); } }
+  // Your history starts at a fixed record. Older records (from before you had the ring)
+  // stay stored but are never shown or analysed.
+  S.start = S.demo || !S.name ? null : historyStart(S.name);
+  S.hidden = 0;
+  if (S.start != null) { const n = raw.length; raw = raw.filter(r => r.idx >= S.start); S.hidden = n - raw.length; }
   S.recs = M.prepare(raw);
   S.nights = M.allNights(S.recs);
   S.scores = S.nights.map((_, i) => M.readiness(S.nights, i));
@@ -41,6 +46,16 @@ async function loadData() {
   S.days = [];
   if (S.recs.length) for (let d = Math.max(M.startOfDay(S.recs[0].ms), today - 89 * 86400e3); d <= today; d += 86400e3) S.days.push(M.dayStats(S.recs, d));
   if (S.sleepIdx == null || S.sleepIdx >= S.nights.length) S.sleepIdx = latestNightIdx();
+}
+// Defaults to the record after the first clock set (that is when you started with the ring),
+// then stays fixed even if the clock is set again later.
+function historyStart(name) {
+  let v = store.getPref(`historyStart:${name}`, null);
+  if (v == null) {
+    const segs = store.loadSegments(name);
+    if (segs.length) { v = segs[0].upToIndex + 1; store.setPref(`historyStart:${name}`, v); }
+  }
+  return v;
 }
 const latestNightIdx = () => { for (let i = S.nights.length - 1; i >= 0; i--) if (S.nights[i].found && S.nights[i].complete !== false) return i; return S.nights.length - 1; };
 
@@ -432,6 +447,7 @@ function renderRing() {
   const first = S.recs[0], last = S.recs[S.recs.length - 1];
   const info = node(h`<div class="card"><div class="head"><h2>Ring &amp; data</h2></div><ul class="list">
     <li><span class="k">Last sync</span><span class="v">${ls ? `${ago(ls)}` : 'never'}</span></li>
+    ${S.start != null ? `<li><span class="k">History starts</span><span class="v">record ${S.start}${S.hidden ? ` · ${S.hidden} older ignored` : ''}</span></li>` : ''}
     <li><span class="k">Records saved</span><span class="v">${S.recs.length.toLocaleString()}${S.demo ? ' (demo)' : ''}</span></li>
     <li><span class="k">Covers</span><span class="v">${first ? `${C.fmtDay(first.ms)} – ${C.fmtDay(last.ms)}` : '–'}</span></li>
     <li><span class="k">Nights with sleep</span><span class="v">${S.nights.filter(n => n.found).length}</span></li>

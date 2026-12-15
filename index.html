@@ -361,11 +361,29 @@ async function getCmdChars() {
 }
 
 function onRespEvent(ev) { onResponse(ev.target.value); }
+// Reply trailer = CRC-16/CCITT-FALSE (init 0xFFFF, poly 0x1021) over bytes 3..n-3,
+// stored little-endian. Verified on fw 02.00.96.00 replies (05, 07, 08, 02, 04).
+function crc16(bytes) {
+  let c = 0xffff;
+  for (const b of bytes) {
+    c ^= b << 8;
+    for (let i = 0; i < 8; i++) c = (c & 0x8000) ? ((c << 1) ^ 0x1021) & 0xffff : (c << 1) & 0xffff;
+  }
+  return c;
+}
+function crcOk(v) {
+  if (v.byteLength < 5) return null;
+  const a = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  return crc16(a.subarray(3, a.length - 2)) === (a[a.length - 2] | (a[a.length - 1] << 8));
+}
+
 function onResponse(v) {
   const op = v.byteLength ? v.getUint8(0) : -1;
   const res = v.byteLength > 1 ? v.getUint8(1) : -1;
-  log(`← ${hex(v)}  (op 0x${op.toString(16).padStart(2, '0')}, ${RESULT[res] || 'result 0x' + res.toString(16)}, ${v.byteLength} bytes)`);
-  try { decodeResponse(op, res, v); } catch (e) { log(`Decode error: ${errText(e)}`, 'warn'); }
+  const ok = crcOk(v);
+  log(`← ${hex(v)}  (op 0x${op.toString(16).padStart(2, '0')}, ${RESULT[res] || 'result 0x' + res.toString(16)}, ${v.byteLength} bytes${ok === false ? ', CRC MISMATCH' : ''})`, ok === false ? 'warn' : '');
+  if (ok === false) log('Packet failed its checksum: not decoding it. Try the query again.', 'warn');
+  else try { decodeResponse(op, res, v); } catch (e) { log(`Decode error: ${errText(e)}`, 'warn'); }
   if (waiter && waiter.op === op) waiter.got(v);
 }
 

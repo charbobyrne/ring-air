@@ -80,6 +80,14 @@ function log(msg, cls) {
 const hex = dv => Array.from(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength))
   .map(b => b.toString(16).padStart(2, '0')).join(' ');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Bluefy can reject with a string or a plain object rather than an Error.
+function errText(e) {
+  if (e == null) return String(e);
+  if (typeof e === 'string') return e;
+  if (e.name || e.message) return `${e.name || 'Error'}: ${e.message || '(no message)'}`;
+  try { const j = JSON.stringify(e); if (j && j !== '{}') return j; } catch (_) {}
+  return `${Object.prototype.toString.call(e)} ${String(e)}`;
+}
 
 // Bluefy / Chrome / Edge use navigator.bluetooth; the iOS WebBLE extension uses navigator.webble.
 const bt = navigator.bluetooth || navigator.webble;
@@ -97,6 +105,7 @@ async function connect(showAll) {
     log('No Web Bluetooth here. On iPhone use Bluefy (or the WebBLE extension); on Windows use Chrome or Edge, over HTTPS.', 'warn');
     return;
   }
+  let step = 'pick device';
   try {
     const opts = { optionalServices: [DEVICE_INFO_SVC, STATE_SVC] };
     if (showAll) opts.acceptAllDevices = true;
@@ -109,15 +118,17 @@ async function connect(showAll) {
       log('Disconnected.', 'warn');
       setConnected(false);
     });
+    step = 'connect';
     log('Connecting to GATT…');
     server = await device.gatt.connect();
     log('Connected.');
     setConnected(true);
+    step = 'read';
     await listServices();
     await readDeviceInfo();
     await readState();
   } catch (e) {
-    log(`Error: ${e.name}: ${e.message}`, 'warn');
+    log(`Error at step "${step}": ${errText(e)}`, 'warn');
     if (device && device.gatt.connected) setConnected(true);
   }
 }
@@ -127,14 +138,14 @@ async function listServices() {
     const svcs = await server.getPrimaryServices();
     log(`Services allowed to this page: ${svcs.map(s => s.uuid).join(', ') || '(none)'}`);
   } catch (e) {
-    log(`Could not list services: ${e.message}`, 'warn');
+    log(`Could not list services: ${errText(e)}`, 'warn');
   }
 }
 
 async function readDeviceInfo() {
   let svc;
   try { svc = await server.getPrimaryService(DEVICE_INFO_SVC); }
-  catch (e) { log(`No Device Information service: ${e.message}`, 'warn'); return; }
+  catch (e) { log(`No Device Information service: ${errText(e)}`, 'warn'); return; }
   const dec = new TextDecoder();
   for (const [field, uuid] of Object.entries(DI_CHARS)) {
     try {
@@ -143,7 +154,7 @@ async function readDeviceInfo() {
       $(field).textContent = text;
       log(`${field.slice(2)}: ${text}`);
     } catch (e) {
-      log(`${field.slice(2)}: unreadable (${e.message})`);
+      log(`${field.slice(2)}: unreadable (${errText(e)})`);
     }
   }
 }
@@ -152,7 +163,7 @@ async function readState() {
   let ch;
   try {
     ch = await (await server.getPrimaryService(STATE_SVC)).getCharacteristic(STATE_CHAR);
-  } catch (e) { log(`No Device State characteristic: ${e.message}`, 'warn'); return; }
+  } catch (e) { log(`No Device State characteristic: ${errText(e)}`, 'warn'); return; }
 
   // An all-zero reading means "unknown": try a few times.
   for (let attempt = 1; attempt <= 5; attempt++) {
@@ -181,12 +192,18 @@ function showState(v) {
 $('find').onclick = () => connect(false);
 $('findAll').onclick = () => connect(true);
 $('refresh').onclick = async () => {
-  try { await readState(); } catch (e) { log(`Error: ${e.message}`, 'warn'); }
+  try { await readState(); } catch (e) { log(`Error: ${errText(e)}`, 'warn'); }
 };
 $('disconnect').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
 
 log(bt ? `Web Bluetooth available (${navigator.bluetooth ? 'navigator.bluetooth' : 'navigator.webble'}). Tap "Find my ring".`
        : 'No Web Bluetooth in this browser. Use Bluefy on iPhone, or Chrome/Edge on Windows.', bt ? '' : 'warn');
+if (bt && bt.getAvailability) {
+  bt.getAvailability()
+    .then(ok => log(ok ? 'Bluetooth adapter: available.' : 'Bluetooth adapter: NOT available. Check Bluetooth is on and Bluefy is allowed to use it (iPhone Settings → Bluefy → Bluetooth).', ok ? '' : 'warn'))
+    .catch(e => log(`Could not check Bluetooth availability: ${errText(e)}`));
+}
+log(`Browser: ${navigator.userAgent}`);
 if (!window.isSecureContext) log('Page is not HTTPS: Bluetooth will be blocked. Host it on GitHub Pages.', 'warn');
 </script>
 </body>

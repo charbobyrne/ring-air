@@ -587,10 +587,28 @@ function logLine(l) { const d = document.createElement('div'); d.className = l.l
 logBus.addEventListener('line', ev => { const lb = $('logBox'); if (lb) { lb.appendChild(logLine(ev.detail)); lb.scrollTop = lb.scrollHeight; } });
 
 // ---------- Backup / restore / CSV ----------
+// Bluefy (iOS) ignores file downloads, so on phones show the text with Copy / Share instead.
 function download(name, text, type) {
+  if (matchMedia('(pointer: coarse)').matches) { textSheet(name, text); return; }
   const url = URL.createObjectURL(new Blob([text], { type }));
   const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+function textSheet(name, text) {
+  const canShare = typeof navigator.share === 'function';
+  const sh = openSheet(h`<h2>${esc(name)}</h2>
+    <p class="muted" style="font-size:.9rem">This browser can't save files. Copy the text below and paste it into Notes, Mail or a message${canShare ? ', or use Share' : ''}.</p>
+    <textarea readonly rows="8" style="width:100%;box-sizing:border-box;font:12px/1.35 ui-monospace,Menlo,monospace;background:var(--card-2);color:inherit;border:1px solid var(--line);border-radius:12px;padding:10px;resize:none">${esc(text)}</textarea>
+    <p class="faint" style="font-size:.8rem;margin:6px 0 0">${text.length.toLocaleString()} characters</p>
+    <div class="btn-row" style="margin-top:14px"><button class="btn ghost" data-close>Close</button>${canShare ? '<button class="btn ghost" data-a="share">Share</button>' : ''}<button class="btn" data-a="copy">Copy</button></div>`);
+  const ta = sh.querySelector('textarea');
+  sh.querySelector('[data-a="copy"]').addEventListener('click', async () => {
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch { /* fall back below */ }
+    if (!ok) { ta.focus(); ta.setSelectionRange(0, text.length); try { ok = document.execCommand('copy'); } catch { ok = false; } }
+    toast(ok ? 'Copied' : 'Copy blocked: press and hold the text, then Select All and Copy');
+  });
+  sh.querySelector('[data-a="share"]')?.addEventListener('click', () => navigator.share({ title: name, text }).catch(() => {}));
 }
 async function backup() {
   if (S.demo || !S.name) { toast('Nothing to back up yet.'); return; }

@@ -27,11 +27,14 @@
   table { border-collapse: collapse; font-size: .8rem; white-space: nowrap; }
   th, td { padding: 4px 8px; border-bottom: 1px solid #8884; text-align: right; }
   th { opacity: .7; font-weight: 500; }
+  #confirmBox { position: fixed; inset: 0; background: #0009; display: flex; align-items: center; justify-content: center; padding: 16px; }
+  #confirmBox[hidden] { display: none; }
+  #confirmBox .panel { background: Canvas; color: CanvasText; border-radius: 14px; padding: 18px; max-width: 420px; white-space: pre-wrap; }
 </style>
 </head>
 <body>
 <h1>Ring AIR – signal test</h1>
-<p class="sub">Read-only. The only commands this page can send are four read-only queries (05, 07, 08, 04), and only when you tap their buttons.</p>
+<p class="sub">The only commands this page can send are four read-only queries (05, 07, 08, 04), plus "set ring time" (02) after you confirm it. Nothing is sent unless you tap a button.</p>
 
 <div class="row">
   <button id="find">Find my ring</button>
@@ -62,6 +65,7 @@
   <button id="q05" class="secondary q" disabled>Ring time (05)</button>
   <button id="q08" class="secondary q" disabled>Newest index (08)</button>
   <button id="q07" class="secondary q" disabled>Oldest index (07)</button>
+  <button id="setTime" class="secondary q" disabled>Set ring time (02)…</button>
 </div>
 <div class="row">
   <label style="align-self:center">From index</label>
@@ -75,12 +79,20 @@
   <dt>Newest index</dt><dd id="r-newest">–</dd>
 </dl>
 <div class="tablewrap"><table id="records" hidden>
-  <thead><tr><th>Index</th><th>Ring time</th><th>Real time*</th><th>HR</th><th>HRV</th><th>SpO2</th><th>Type</th><th>Skin max</th><th>Skin min</th><th>Activity</th><th>Steps</th><th>Stress (raw)</th></tr></thead>
+  <thead><tr><th>Index</th><th>Ring time</th><th>Real time*</th><th>HR</th><th>HRV</th><th>SpO2</th><th>Type</th><th>Skin max</th><th>Skin min</th><th>Activity</th><th>Steps</th><th>Stress</th></tr></thead>
   <tbody></tbody>
 </table></div>
 <p class="sub" id="realnote">*Real time = ring time corrected by the ring's clock error. Tap "Ring time (05)" to measure it.</p>
 
 <div id="log"></div>
+
+<div id="confirmBox" hidden><div class="panel">
+  <div id="confirmText"></div>
+  <div class="row" style="margin:16px 0 0">
+    <button id="confirmYes">Set time</button>
+    <button id="confirmNo" class="secondary">Cancel</button>
+  </div>
+</div></div>
 
 <script>
 'use strict';
@@ -98,12 +110,17 @@ const STATE_SVC  = '86f61000-f706-58a0-95b2-1fb9261e4dc7';
 const STATE_CHAR = '86f61001-f706-58a0-95b2-1fb9261e4dc7';
 // Read-only queries, with their exact allowed request lengths.
 const QUERY_WHITELIST = { 0x05: 1, 0x07: 1, 0x08: 1, 0x04: 3 };
+// Commands that change ring state: only with the token, only after confirm().
+// 0x02 = 02 + uint32 LE UTC seconds (Gadgetbridge UltrahumanWriteTime.kt).
+const CONFIRMED_ONLY = { 0x02: 5 };
+const CONFIRM_TOKEN = Symbol('user-confirmed');
 const CMD_SVC   = '86f65000-f706-58a0-95b2-1fb9261e4dc7';
 const CMD_WRITE = '86f65001-f706-58a0-95b2-1fb9261e4dc7';
 const CMD_RESP  = '86f65002-f706-58a0-95b2-1fb9261e4dc7';
 // SAFETY: sendQuery() below is the ONLY place in this file that writes to the
-// ring, and it refuses anything not in QUERY_WHITELIST. Reset (0x98), airplane
-// mode (0x70), set time (0x02) and power saving (0xD1/0xD2) are never sent.
+// ring. It sends read-only queries from QUERY_WHITELIST, and set time (0x02)
+// only when setRingTime() passes the private token after you confirm a dialog.
+// Reset (0x98), airplane mode (0x70) and power saving (0xD1/0xD2) are never sent.
 // 8d53dc1d-1db7-4cd3-868b-8a527460aa84 is the firmware-update (SMP/DFU) service:
 // never touch it.
 
@@ -305,7 +322,30 @@ function stopLive() {
 // 0x13 and 0x0f are not in Gadgetbridge's docs; meanings inferred from fw 02.00.96.00.
 const RESULT = { 0x00: 'OK', 0xee: 'no data', 0xff: 'FAILED', 0x13: 'end of batch', 0x0f: 'no newer records' };
 const TYPES = { 1: 'normal', 5: 'exercise', 6: 'breathing', 10: '10 (idle?)', 100: 'not worn' };
-let clockOffset = null;   // seconds to add to ring time to get real time
+let clockOffset = null;   // seconds to add to ring time to get real time (now)
+let newestIdx = null, lastSetOk = null;
+// When the ring's clock is set, records already stored keep their old-clock
+// timestamps. Each segment remembers the offset that applied up to an index.
+const segKey = () => `ringClockSegments:${(device && device.name) || 'unknown'}`;
+const memStore = {};   // fallback if localStorage is blocked
+function loadSegments() {
+  let raw = memStore[segKey()];
+  try { raw = localStorage.getItem(segKey()) ?? raw; } catch (_) {}
+  try { return JSON.parse(raw) || []; } catch (_) { return []; }
+}
+function saveSegment(upToIndex, offset) {
+  const segs = loadSegments().filter(sg => sg.upToIndex !== upToIndex);
+  segs.push({ upToIndex, offset, savedAt: new Date().toISOString() });
+  segs.sort((a, b) => a.upToIndex - b.upToIndex);
+  const json = JSON.stringify(segs);
+  memStore[segKey()] = json;
+  try { localStorage.setItem(segKey(), json); }
+  catch (_) { log('Could not save the clock history in this browser; it will be lost when the page closes.', 'warn'); }
+}
+function offsetFor(idx) {
+  const seg = loadSegments().find(sg => idx <= sg.upToIndex);
+  return seg ? seg.offset : clockOffset;
+}
 let lastRecordIndex = null;
 
 async function getCmdChars() {
@@ -330,17 +370,22 @@ function onResponse(v) {
 }
 
 function decodeResponse(op, res, v) {
+  if (op === 0x02 && res !== 0x00) lastSetOk = false;
   if (res !== 0x00) return;
   if (op === 0x05 && v.byteLength >= 7) {
     const t = v.getUint32(3, true);
     const drift = Math.round(t - Date.now() / 1000);
     clockOffset = -drift;
-    document.querySelectorAll('#records tbody tr').forEach(tr => tr.children[2].textContent = realTime(+tr.dataset.t));
+    refreshRealTimes();
+    if (Math.abs(drift) > 60) log(`Ring clock is ${fmtDur(Math.abs(drift))} ${drift >= 0 ? 'ahead' : 'behind'}. Tap "Set ring time (02)…" to fix it.`, 'warn');
     $('r-time').textContent = `${new Date(t * 1000).toLocaleString()} (ring is ${fmtDur(Math.abs(drift))} ${drift >= 0 ? 'ahead of' : 'behind'} this phone)`;
   } else if ((op === 0x07 || op === 0x08) && v.byteLength >= 5) {
     const idx = v.getUint16(3, true);
     $(op === 0x07 ? 'r-oldest' : 'r-newest').textContent = String(idx);
+    if (op === 0x08) newestIdx = idx;
     if (op === 0x08 && !$('startIdx').value) $('startIdx').value = Math.max(0, idx - 6);
+  } else if (op === 0x02) {
+    lastSetOk = v.byteLength >= 3 && v.getUint8(2) === 0x01;
   } else if (op === 0x04) {
     const n = v.getUint8(2);
     const fit = Math.floor((v.byteLength - 3) / 32);
@@ -356,8 +401,12 @@ function fmtDur(sec) {
   return `${(sec / 86400).toFixed(1)} days`;
 }
 
-function realTime(t) {
-  return clockOffset == null ? '(tap 05)' : new Date((t + clockOffset) * 1000).toLocaleString();
+function realTime(t, idx) {
+  const off = offsetFor(idx);
+  return off == null ? '(tap 05)' : new Date((t + off) * 1000).toLocaleString();
+}
+function refreshRealTimes() {
+  document.querySelectorAll('#records tbody tr').forEach(tr => tr.children[2].textContent = realTime(+tr.dataset.t, +tr.dataset.idx));
 }
 
 function addRecord(d) {
@@ -367,10 +416,11 @@ function addRecord(d) {
   const type = d.getUint8(7);
   const f = x => Number.isFinite(x) ? x.toFixed(2) : '?';
   const spo2 = d.getUint8(6);
-  const stressRaw = `${d.getUint8(28).toString(16).padStart(2, '0')} ${d.getUint8(29).toString(16).padStart(2, '0')}`;
-  const cells = [idx, new Date(t * 1000).toLocaleString(), realTime(t), d.getUint8(4), d.getUint8(5),
+  const sb = d.getUint8(28);   // Gadgetbridge: stress = byte28 * 100 / 255, 0 = none
+  const stress = sb ? Math.round(sb * 100 / 255) : '–';
+  const cells = [idx, new Date(t * 1000).toLocaleString(), realTime(t, idx), d.getUint8(4), d.getUint8(5),
     spo2 === 0xff ? '–' : spo2, TYPES[type] || type, f(d.getFloat32(12, true)), f(d.getFloat32(16, true)),
-    d.getUint16(24, true), d.getUint16(26, true), stressRaw];
+    d.getUint16(24, true), d.getUint16(26, true), stress];
   const tr = document.createElement('tr');
   for (const c of cells) { const td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }
   const tb = $('records').querySelector('tbody');
@@ -382,10 +432,12 @@ function addRecord(d) {
 }
 
 // The only function that writes to the ring.
-async function sendQuery(bytes, quietMs) {
+async function sendQuery(bytes, quietMs, token) {
   const op = bytes[0];
-  if (!(op in QUERY_WHITELIST) || bytes.length !== QUERY_WHITELIST[op]) {
-    log(`Refused to send ${Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(' ')}: not a whitelisted read-only query.`, 'warn');
+  const okQuery = op in QUERY_WHITELIST && bytes.length === QUERY_WHITELIST[op];
+  const okConfirmed = token === CONFIRM_TOKEN && op in CONFIRMED_ONLY && bytes.length === CONFIRMED_ONLY[op];
+  if (!okQuery && !okConfirmed) {
+    log(`Refused to send ${Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(' ')}: not an allowed command.`, 'warn');
     return;
   }
   if (busy) { log('Still waiting for the previous query.', 'warn'); return; }
@@ -422,6 +474,48 @@ function query04(start) {
   return sendQuery([0x04, start & 0xff, start >> 8], 2000);
 }
 
+function askUser(text) {
+  return new Promise(resolve => {
+    $('confirmText').textContent = text;
+    $('confirmBox').hidden = false;
+    const done = ans => { $('confirmBox').hidden = true; $('confirmYes').onclick = $('confirmNo').onclick = null; resolve(ans); };
+    $('confirmYes').onclick = () => done(true);
+    $('confirmNo').onclick = () => done(false);
+  });
+}
+
+async function setRingTime() {
+  if (busy) { log('Still waiting for the previous query.', 'warn'); return; }
+  $('setTime').disabled = true;
+  try {
+    // Measure the current error and the newest record first (both read-only).
+    clockOffset = null; newestIdx = null;
+    await sendQuery([0x05], 800);
+    await sendQuery([0x08], 800);
+    if (clockOffset == null || newestIdx == null) { log('Could not read the ring clock and newest index; not setting the time.', 'warn'); return; }
+    if (Math.abs(clockOffset) <= 5) { log(`Ring clock is already within ${Math.abs(clockOffset)} s of this phone. Nothing to do.`); return; }
+    const off = -clockOffset;
+    const ok = await askUser(`Set the ring's clock to this phone's time (${new Date().toLocaleString()})?\n\n` +
+      `It is now ${fmtDur(Math.abs(off))} ${off >= 0 ? 'ahead' : 'behind'}.\n` +
+      `This sends command 02 only. It erases nothing; records 0–${newestIdx} keep their old times, which this page will keep correcting.`);
+    if (!ok) { log('Set time cancelled. Nothing sent.'); return; }
+    saveSegment(newestIdx, clockOffset);   // before sending, so old records stay correct whatever happens
+    log(`Saved: records up to ${newestIdx} use the old clock offset (${fmtDur(Math.abs(clockOffset))}).`);
+    const now = Math.floor(Date.now() / 1000);  // UTC seconds, computed at send time
+    lastSetOk = null;
+    await sendQuery([0x02, now & 0xff, (now >>> 8) & 0xff, (now >>> 16) & 0xff, (now >>> 24) & 0xff], 800, CONFIRM_TOKEN);
+    if (lastSetOk !== true) { log(`The ring did not confirm the new time (expected 02 00 01). Check the log above.`, 'warn'); }
+    else log('Ring accepted the new time. Checking…');
+    await sleep(500);
+    await sendQuery([0x05], 800);
+    if (clockOffset != null && Math.abs(clockOffset) <= 5) log(`Ring clock is now within ${Math.abs(clockOffset)} s of this phone.`);
+    refreshRealTimes();
+  } finally {
+    $('setTime').disabled = !(device && device.gatt.connected);
+  }
+}
+
+$('setTime').onclick = setRingTime;
 $('q05').onclick = () => sendQuery([0x05], 800);
 $('q07').onclick = () => sendQuery([0x07], 800);
 $('q08').onclick = () => sendQuery([0x08], 800);

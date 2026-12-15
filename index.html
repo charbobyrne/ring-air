@@ -75,9 +75,10 @@
   <dt>Newest index</dt><dd id="r-newest">–</dd>
 </dl>
 <div class="tablewrap"><table id="records" hidden>
-  <thead><tr><th>Index</th><th>Time</th><th>HR</th><th>HRV</th><th>SpO2</th><th>Type</th><th>Skin max</th><th>Skin min</th><th>Activity</th><th>Steps</th><th>Stress</th></tr></thead>
+  <thead><tr><th>Index</th><th>Ring time</th><th>Real time*</th><th>HR</th><th>HRV</th><th>SpO2</th><th>Type</th><th>Skin max</th><th>Skin min</th><th>Activity</th><th>Steps</th><th>Stress (raw)</th></tr></thead>
   <tbody></tbody>
 </table></div>
+<p class="sub" id="realnote">*Real time = ring time corrected by the ring's clock error. Tap "Ring time (05)" to measure it.</p>
 
 <div id="log"></div>
 
@@ -301,8 +302,10 @@ function stopLive() {
 }
 
 // ---------- History queries (0x05, 0x07, 0x08, 0x04 only) ----------
-const RESULT = { 0x00: 'OK', 0xee: 'no data', 0xff: 'FAILED' };
-const TYPES = { 1: 'normal', 5: 'exercise', 6: 'breathing', 100: 'not worn' };
+// 0x13 and 0x0f are not in Gadgetbridge's docs; meanings inferred from fw 02.00.96.00.
+const RESULT = { 0x00: 'OK', 0xee: 'no data', 0xff: 'FAILED', 0x13: 'end of batch', 0x0f: 'no newer records' };
+const TYPES = { 1: 'normal', 5: 'exercise', 6: 'breathing', 10: '10 (idle?)', 100: 'not worn' };
+let clockOffset = null;   // seconds to add to ring time to get real time
 let lastRecordIndex = null;
 
 async function getCmdChars() {
@@ -331,6 +334,8 @@ function decodeResponse(op, res, v) {
   if (op === 0x05 && v.byteLength >= 7) {
     const t = v.getUint32(3, true);
     const drift = Math.round(t - Date.now() / 1000);
+    clockOffset = -drift;
+    document.querySelectorAll('#records tbody tr').forEach(tr => tr.children[2].textContent = realTime(+tr.dataset.t));
     $('r-time').textContent = `${new Date(t * 1000).toLocaleString()} (ring is ${fmtDur(Math.abs(drift))} ${drift >= 0 ? 'ahead of' : 'behind'} this phone)`;
   } else if ((op === 0x07 || op === 0x08) && v.byteLength >= 5) {
     const idx = v.getUint16(3, true);
@@ -351,20 +356,27 @@ function fmtDur(sec) {
   return `${(sec / 86400).toFixed(1)} days`;
 }
 
+function realTime(t) {
+  return clockOffset == null ? '(tap 05)' : new Date((t + clockOffset) * 1000).toLocaleString();
+}
+
 function addRecord(d) {
   const idx = d.getUint16(30, true);
   lastRecordIndex = idx;
   const t = d.getUint32(0, true);
   const type = d.getUint8(7);
   const f = x => Number.isFinite(x) ? x.toFixed(2) : '?';
-  const cells = [idx, new Date(t * 1000).toLocaleString(), d.getUint8(4), d.getUint8(5), d.getUint8(6),
-    TYPES[type] || type, f(d.getFloat32(12, true)), f(d.getFloat32(16, true)),
-    d.getUint16(24, true), d.getUint16(26, true), d.getUint16(28, true)];
+  const spo2 = d.getUint8(6);
+  const stressRaw = `${d.getUint8(28).toString(16).padStart(2, '0')} ${d.getUint8(29).toString(16).padStart(2, '0')}`;
+  const cells = [idx, new Date(t * 1000).toLocaleString(), realTime(t), d.getUint8(4), d.getUint8(5),
+    spo2 === 0xff ? '–' : spo2, TYPES[type] || type, f(d.getFloat32(12, true)), f(d.getFloat32(16, true)),
+    d.getUint16(24, true), d.getUint16(26, true), stressRaw];
   const tr = document.createElement('tr');
   for (const c of cells) { const td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }
   const tb = $('records').querySelector('tbody');
   const old = tb.querySelector(`tr[data-idx="${idx}"]`);
   tr.dataset.idx = idx;
+  tr.dataset.t = t;
   if (old) old.replaceWith(tr); else tb.appendChild(tr);
   $('records').hidden = false;
 }

@@ -21,11 +21,17 @@
   dt { opacity: .7; } dd { margin: 0; word-break: break-all; }
   #log { font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace; background: #8881; border: 1px solid #8884; border-radius: 10px; padding: 10px; height: 260px; overflow: auto; white-space: pre-wrap; }
   .warn { color: #c0392b; }
+  h2 { font-size: 1.05rem; margin: 20px 0 8px; }
+  input[type=number] { font: inherit; width: 7em; padding: 10px; border-radius: 10px; border: 1px solid #8886; background: transparent; color: inherit; }
+  .tablewrap { overflow-x: auto; margin-bottom: 16px; }
+  table { border-collapse: collapse; font-size: .8rem; white-space: nowrap; }
+  th, td { padding: 4px 8px; border-bottom: 1px solid #8884; text-align: right; }
+  th { opacity: .7; font-weight: 500; }
 </style>
 </head>
 <body>
 <h1>Ring AIR – signal test</h1>
-<p class="sub">Read-only. This page only reads; it never writes to the ring or sends it commands.</p>
+<p class="sub">Read-only. The only commands this page can send are four read-only queries (05, 07, 08, 04), and only when you tap their buttons.</p>
 
 <div class="row">
   <button id="find">Find my ring</button>
@@ -51,6 +57,28 @@
   <dt>Raw state</dt><dd id="i-raw">–</dd>
 </dl>
 
+<h2>History queries</h2>
+<div class="row">
+  <button id="q05" class="secondary q" disabled>Ring time (05)</button>
+  <button id="q08" class="secondary q" disabled>Newest index (08)</button>
+  <button id="q07" class="secondary q" disabled>Oldest index (07)</button>
+</div>
+<div class="row">
+  <label style="align-self:center">From index</label>
+  <input id="startIdx" type="number" min="0" max="65535" placeholder="index">
+  <button id="q04" class="secondary q" disabled>Get records (04)</button>
+  <button id="q04next" class="secondary q" disabled>Next batch</button>
+</div>
+<dl>
+  <dt>Ring time</dt><dd id="r-time">–</dd>
+  <dt>Oldest index</dt><dd id="r-oldest">–</dd>
+  <dt>Newest index</dt><dd id="r-newest">–</dd>
+</dl>
+<div class="tablewrap"><table id="records" hidden>
+  <thead><tr><th>Index</th><th>Time</th><th>HR</th><th>HRV</th><th>SpO2</th><th>Type</th><th>Skin max</th><th>Skin min</th><th>Activity</th><th>Steps</th><th>Stress</th></tr></thead>
+  <tbody></tbody>
+</table></div>
+
 <div id="log"></div>
 
 <script>
@@ -67,11 +95,14 @@ const DI_CHARS = {           // serial (2a25) is skipped: Chrome blocklists it
 };
 const STATE_SVC  = '86f61000-f706-58a0-95b2-1fb9261e4dc7';
 const STATE_CHAR = '86f61001-f706-58a0-95b2-1fb9261e4dc7';
-// The command service (86f65000…) is deliberately NOT requested. Chrome then
-// blocks it, but Bluefy exposes every service anyway (seen 2026-12-14), so the
-// real safeguard is that this file never calls writeValue. The only subscription
-// is to the Device State characteristic (live battery/temperature), which sends
-// the ring no commands.
+// Read-only queries, with their exact allowed request lengths.
+const QUERY_WHITELIST = { 0x05: 1, 0x07: 1, 0x08: 1, 0x04: 3 };
+const CMD_SVC   = '86f65000-f706-58a0-95b2-1fb9261e4dc7';
+const CMD_WRITE = '86f65001-f706-58a0-95b2-1fb9261e4dc7';
+const CMD_RESP  = '86f65002-f706-58a0-95b2-1fb9261e4dc7';
+// SAFETY: sendQuery() below is the ONLY place in this file that writes to the
+// ring, and it refuses anything not in QUERY_WHITELIST. Reset (0x98), airplane
+// mode (0x70), set time (0x02) and power saving (0xD1/0xD2) are never sent.
 // 8d53dc1d-1db7-4cd3-868b-8a527460aa84 is the firmware-update (SMP/DFU) service:
 // never touch it.
 
@@ -100,9 +131,12 @@ function errText(e) {
 const bt = navigator.bluetooth || navigator.webble;
 let device = null, server = null;
 let stateChar = null, pollTimer = null, lastRaw = '';
+let cmdWrite = null, cmdResp = null, busy = false, waiter = null;
 const POLL_MS = 30000;
 
 function setConnected(on) {
+  document.querySelectorAll('button.q').forEach(b => b.disabled = !on);
+  if (!on) { cmdWrite = cmdResp = null; }
   $('refresh').disabled = !on;
   $('disconnect').disabled = !on;
   $('find').disabled = on;
@@ -116,7 +150,7 @@ async function connect(showAll) {
   }
   let step = 'pick device';
   try {
-    const opts = { optionalServices: [DEVICE_INFO_SVC, STATE_SVC] };
+    const opts = { optionalServices: [DEVICE_INFO_SVC, STATE_SVC, CMD_SVC] };
     if (showAll) opts.acceptAllDevices = true;
     else opts.filters = [{ namePrefix: 'UH_' }];
     log(showAll ? 'Asking for any device…' : 'Asking for a UH_ device…');
@@ -265,6 +299,119 @@ function stopLive() {
   liveMode = 'off';
   $('live').textContent = 'Live updates: off';
 }
+
+// ---------- History queries (0x05, 0x07, 0x08, 0x04 only) ----------
+const RESULT = { 0x00: 'OK', 0xee: 'no data', 0xff: 'FAILED' };
+const TYPES = { 1: 'normal', 5: 'exercise', 6: 'breathing', 100: 'not worn' };
+let lastRecordIndex = null;
+
+async function getCmdChars() {
+  if (cmdWrite && cmdResp) return;
+  const svc = await server.getPrimaryService(CMD_SVC);
+  cmdWrite = await svc.getCharacteristic(CMD_WRITE);
+  cmdResp = await svc.getCharacteristic(CMD_RESP);
+  const props = c => ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter(k => c.properties && c.properties[k]).join(', ');
+  log(`Command write can: ${props(cmdWrite)} · response can: ${props(cmdResp)}`);
+  cmdResp.addEventListener('characteristicvaluechanged', onRespEvent);
+  await cmdResp.startNotifications();
+  log('Listening for command responses.');
+}
+
+function onRespEvent(ev) { onResponse(ev.target.value); }
+function onResponse(v) {
+  const op = v.byteLength ? v.getUint8(0) : -1;
+  const res = v.byteLength > 1 ? v.getUint8(1) : -1;
+  log(`← ${hex(v)}  (op 0x${op.toString(16).padStart(2, '0')}, ${RESULT[res] || 'result 0x' + res.toString(16)}, ${v.byteLength} bytes)`);
+  try { decodeResponse(op, res, v); } catch (e) { log(`Decode error: ${errText(e)}`, 'warn'); }
+  if (waiter && waiter.op === op) waiter.got(v);
+}
+
+function decodeResponse(op, res, v) {
+  if (res !== 0x00) return;
+  if (op === 0x05 && v.byteLength >= 7) {
+    const t = v.getUint32(3, true);
+    const drift = Math.round(t - Date.now() / 1000);
+    $('r-time').textContent = `${new Date(t * 1000).toLocaleString()} (ring is ${fmtDur(Math.abs(drift))} ${drift >= 0 ? 'ahead of' : 'behind'} this phone)`;
+  } else if ((op === 0x07 || op === 0x08) && v.byteLength >= 5) {
+    const idx = v.getUint16(3, true);
+    $(op === 0x07 ? 'r-oldest' : 'r-newest').textContent = String(idx);
+    if (op === 0x08 && !$('startIdx').value) $('startIdx').value = Math.max(0, idx - 6);
+  } else if (op === 0x04) {
+    const n = v.getUint8(2);
+    const fit = Math.floor((v.byteLength - 3) / 32);
+    if (n > fit) log(`Packet says ${n} records but only ${fit} fit in ${v.byteLength} bytes; decoding ${fit}.`, 'warn');
+    for (let r = 0; r < Math.min(n, fit); r++) addRecord(new DataView(v.buffer, v.byteOffset + 3 + r * 32, 32));
+  }
+}
+
+function fmtDur(sec) {
+  if (sec < 120) return `${sec} s`;
+  if (sec < 7200) return `${Math.round(sec / 60)} min`;
+  if (sec < 172800) return `${(sec / 3600).toFixed(1)} h`;
+  return `${(sec / 86400).toFixed(1)} days`;
+}
+
+function addRecord(d) {
+  const idx = d.getUint16(30, true);
+  lastRecordIndex = idx;
+  const t = d.getUint32(0, true);
+  const type = d.getUint8(7);
+  const f = x => Number.isFinite(x) ? x.toFixed(2) : '?';
+  const cells = [idx, new Date(t * 1000).toLocaleString(), d.getUint8(4), d.getUint8(5), d.getUint8(6),
+    TYPES[type] || type, f(d.getFloat32(12, true)), f(d.getFloat32(16, true)),
+    d.getUint16(24, true), d.getUint16(26, true), d.getUint16(28, true)];
+  const tr = document.createElement('tr');
+  for (const c of cells) { const td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }
+  const tb = $('records').querySelector('tbody');
+  const old = tb.querySelector(`tr[data-idx="${idx}"]`);
+  tr.dataset.idx = idx;
+  if (old) old.replaceWith(tr); else tb.appendChild(tr);
+  $('records').hidden = false;
+}
+
+// The only function that writes to the ring.
+async function sendQuery(bytes, quietMs) {
+  const op = bytes[0];
+  if (!(op in QUERY_WHITELIST) || bytes.length !== QUERY_WHITELIST[op]) {
+    log(`Refused to send ${Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(' ')}: not a whitelisted read-only query.`, 'warn');
+    return;
+  }
+  if (busy) { log('Still waiting for the previous query.', 'warn'); return; }
+  busy = true;
+  try {
+    await getCmdChars();
+    const pkt = new Uint8Array(bytes);
+    log(`→ ${hex(new DataView(pkt.buffer))}`);
+    let count = 0;
+    const done = new Promise(resolve => {
+      let timer = setTimeout(finish, 5000);           // give up if no reply at all
+      function finish() { waiter = null; resolve(); }
+      waiter = { op, got() { count++; clearTimeout(timer); timer = setTimeout(finish, quietMs); } };
+    });
+    if (cmdWrite.properties.writeWithoutResponse && cmdWrite.writeValueWithoutResponse) await cmdWrite.writeValueWithoutResponse(pkt);
+    else if (cmdWrite.writeValueWithResponse) await cmdWrite.writeValueWithResponse(pkt);
+    else await cmdWrite.writeValue(pkt);
+    await done;
+    if (!count) log(`No reply to 0x${op.toString(16).padStart(2, '0')} within 5 s.`, 'warn');
+  } catch (e) {
+    log(`Query failed: ${errText(e)}`, 'warn');
+  } finally {
+    waiter = null;
+    busy = false;
+  }
+}
+
+function query04(start) {
+  if (!Number.isInteger(start) || start < 0 || start > 0xffff) { log('Enter an index between 0 and 65535 (tap "Newest index" first).', 'warn'); return; }
+  $('startIdx').value = start;
+  return sendQuery([0x04, start & 0xff, start >> 8], 2000);
+}
+
+$('q05').onclick = () => sendQuery([0x05], 800);
+$('q07').onclick = () => sendQuery([0x07], 800);
+$('q08').onclick = () => sendQuery([0x08], 800);
+$('q04').onclick = () => query04(parseInt($('startIdx').value, 10));
+$('q04next').onclick = () => query04(lastRecordIndex == null ? parseInt($('startIdx').value, 10) : lastRecordIndex + 1);
 
 $('find').onclick = () => connect(false);
 $('findAll').onclick = () => connect(true);

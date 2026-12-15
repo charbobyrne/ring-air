@@ -65,8 +65,11 @@ const DI_CHARS = {           // serial (2a25) is skipped: Chrome blocklists it
 };
 const STATE_SVC  = '86f61000-f706-58a0-95b2-1fb9261e4dc7';
 const STATE_CHAR = '86f61001-f706-58a0-95b2-1fb9261e4dc7';
-// The command service (86f65000…) is deliberately NOT requested,
-// so this page cannot write to the ring even by mistake.
+// The command service (86f65000…) is deliberately NOT requested. Chrome then
+// blocks it, but Bluefy exposes every service anyway (seen 2026-12-14), so the
+// real safeguard is that this file never calls writeValue or startNotifications.
+// 8d53dc1d-1db7-4cd3-868b-8a527460aa84 is the firmware-update (SMP/DFU) service:
+// never touch it.
 
 const $ = id => document.getElementById(id);
 const logBox = $('log');

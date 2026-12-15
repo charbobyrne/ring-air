@@ -40,6 +40,8 @@
   <div class="card"><div class="v" id="temp">–</div><div class="l">Temperature</div></div>
 </div>
 
+<p class="sub" id="live">Live updates: off</p>
+
 <dl id="info">
   <dt>Name</dt><dd id="i-name">–</dd>
   <dt>Model</dt><dd id="i-model">–</dd>
@@ -67,7 +69,9 @@ const STATE_SVC  = '86f61000-f706-58a0-95b2-1fb9261e4dc7';
 const STATE_CHAR = '86f61001-f706-58a0-95b2-1fb9261e4dc7';
 // The command service (86f65000…) is deliberately NOT requested. Chrome then
 // blocks it, but Bluefy exposes every service anyway (seen 2026-12-14), so the
-// real safeguard is that this file never calls writeValue or startNotifications.
+// real safeguard is that this file never calls writeValue. The only subscription
+// is to the Device State characteristic (live battery/temperature), which sends
+// the ring no commands.
 // 8d53dc1d-1db7-4cd3-868b-8a527460aa84 is the firmware-update (SMP/DFU) service:
 // never touch it.
 
@@ -95,6 +99,8 @@ function errText(e) {
 // Bluefy / Chrome / Edge use navigator.bluetooth; the iOS WebBLE extension uses navigator.webble.
 const bt = navigator.bluetooth || navigator.webble;
 let device = null, server = null;
+let stateChar = null, pollTimer = null, lastRaw = '';
+const POLL_MS = 30000;
 
 function setConnected(on) {
   $('refresh').disabled = !on;
@@ -119,6 +125,7 @@ async function connect(showAll) {
     log(`Picked: ${device.name || '(no name)'} [id ${device.id}]`);
     device.addEventListener('gattserverdisconnected', () => {
       log('Disconnected.', 'warn');
+      stopLive();
       setConnected(false);
     });
     step = 'connect';
@@ -130,6 +137,8 @@ async function connect(showAll) {
     await listServices();
     await readDeviceInfo();
     await readState();
+    step = 'live updates';
+    await startLive();
   } catch (e) {
     log(`Error at step "${step}": ${errText(e)}`, 'warn');
     if (device && device.gatt.connected) setConnected(true);
@@ -162,26 +171,45 @@ async function readDeviceInfo() {
   }
 }
 
-async function readState() {
-  let ch;
+async function getStateChar() {
+  if (stateChar) return stateChar;
   try {
-    ch = await (await server.getPrimaryService(STATE_SVC)).getCharacteristic(STATE_CHAR);
-  } catch (e) { log(`No Device State characteristic: ${errText(e)}`, 'warn'); return; }
+    stateChar = await (await server.getPrimaryService(STATE_SVC)).getCharacteristic(STATE_CHAR);
+  } catch (e) { log(`No Device State characteristic: ${errText(e)}`, 'warn'); }
+  return stateChar;
+}
 
+async function readState() {
+  const ch = await getStateChar();
+  if (!ch) return;
   // An all-zero reading means "unknown": try a few times.
   for (let attempt = 1; attempt <= 5; attempt++) {
     const v = await ch.readValue();
-    $('i-raw').textContent = hex(v);
-    log(`State raw (${v.byteLength} bytes, try ${attempt}): ${hex(v)}`);
-    const allZero = new Uint8Array(v.buffer, v.byteOffset, v.byteLength).every(b => b === 0);
-    if (!allZero && v.byteLength >= 7) { showState(v); return; }
-    if (v.byteLength < 7 && !allZero) { log(`Expected 7 bytes, got ${v.byteLength}. Not decoding.`, 'warn'); return; }
+    if (handleState(v, attempt > 1 ? `read, try ${attempt}` : 'read')) return;
     await sleep(1000);
   }
   log('State stayed all-zero (unknown). Tap "Read again" in a moment.', 'warn');
 }
 
-function showState(v) {
+// Returns true if the value was decoded.
+function handleState(v, source) {
+  const raw = hex(v);
+  const changed = raw !== lastRaw;
+  lastRaw = raw;
+  $('i-raw').textContent = raw;
+  const allZero = new Uint8Array(v.buffer, v.byteOffset, v.byteLength).every(b => b === 0);
+  if (changed) log(`State raw (${v.byteLength} bytes, ${source}): ${raw}`);
+  if (allZero) return false;
+  if (v.byteLength < 7) {
+    if (changed) log(`Expected 7 bytes, got ${v.byteLength}. Not decoding.`, 'warn');
+    return true;
+  }
+  showState(v, changed);
+  markUpdated(source);
+  return true;
+}
+
+function showState(v, logIt) {
   const battery = v.getUint8(0);
   const state = v.getUint8(5);
   const temp = v.getInt8(6);
@@ -189,7 +217,53 @@ function showState(v) {
   $('battery').textContent = `${battery}%`;
   $('charging').textContent = stateText;
   $('temp').textContent = `${temp} °C`;
-  log(`Battery ${battery}%, ${stateText}, ${temp} °C`);
+  if (logIt) log(`Battery ${battery}%, ${stateText}, ${temp} °C`);
+}
+
+let liveMode = 'off';
+function markUpdated(source) {
+  $('live').textContent = `Live updates: ${liveMode} · last update ${new Date().toLocaleTimeString()} (${source})`;
+}
+
+function onNotify(ev) { handleState(ev.target.value, 'notification'); }
+
+async function startLive() {
+  const ch = await getStateChar();
+  if (!ch) return;
+  const p = ch.properties || {};
+  log(`State characteristic can: ${['read', 'notify', 'indicate', 'write', 'writeWithoutResponse'].filter(k => p[k]).join(', ') || '(unknown)'}`);
+  if (p.notify || p.indicate) {
+    try {
+      ch.addEventListener('characteristicvaluechanged', onNotify);
+      await ch.startNotifications();
+      liveMode = 'on (ring pushes changes)';
+      log('Live updates on: the ring will push changes. A check every 30 s also runs in case it stays quiet.');
+    } catch (e) {
+      ch.removeEventListener('characteristicvaluechanged', onNotify);
+      log(`Could not subscribe (${errText(e)}). Checking every 30 s instead.`, 'warn');
+      liveMode = 'on (checking every 30 s)';
+    }
+  } else {
+    liveMode = 'on (checking every 30 s)';
+    log('The ring does not push state changes. Checking every 30 s instead.');
+  }
+  $('live').textContent = `Live updates: ${liveMode}`;
+  clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    if (!device || !device.gatt.connected) return stopLive();
+    try { handleState(await ch.readValue(), 'check'); }
+    catch (e) { log(`Check failed: ${errText(e)}`, 'warn'); }
+  }, POLL_MS);
+}
+
+function stopLive() {
+  clearInterval(pollTimer);
+  pollTimer = null;
+  if (stateChar) stateChar.removeEventListener('characteristicvaluechanged', onNotify);
+  stateChar = null;
+  lastRaw = '';
+  liveMode = 'off';
+  $('live').textContent = 'Live updates: off';
 }
 
 $('find').onclick = () => connect(false);

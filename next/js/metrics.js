@@ -20,6 +20,8 @@ export const STEP_S = 360;            // nominal record spacing
 export const STILL_MAX = 80;
 // Active time = a record with a brisk walk's worth of steps (~10 a minute).
 export const ACTIVE_STEPS = 60;
+// The night ends at the first clear get-up once this much sleep has built up.
+const GETUP_AFTER_S = 4 * 3600, GETUP_ACTIVITY = 140;
 const MIN = 60;
 
 const median = a => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
@@ -53,6 +55,7 @@ export function detectNight(recs, morningMs) {
   if (!win.length) return null;
   // Waking reference HR: median of worn, active-ish records in the day before the window.
   const still = r => r.worn && (r.steps || 0) === 0 && (r.activity || 0) <= STILL_MAX;
+  const getUp = r => r.worn && ((r.activity || 0) >= GETUP_ACTIVITY || (r.steps || 0) > 0);
   const dayRef = recs.filter(r => r.ms >= start - 10 * 3600e3 && r.ms < start + 4 * 3600e3 && r.hr != null).map(r => r.hr);
   // Without enough daytime data, use the awake (non-still) records in the window instead.
   // Never compare the night with itself: with no awake reference, skip the HR check.
@@ -78,6 +81,25 @@ export function detectNight(recs, morningMs) {
     while (run.recs.length && !still(run.recs[run.recs.length - 1])) run.recs.pop();
     // A short still bit (under 20 min) after the last wake-up is lying still awake
     // (e.g. holding the phone), not more sleep: end the night at that wake-up.
+    // After 4 h+ of sleep, a clear get-up (full movement or steps) ends the night unless
+    // it is followed by an hour of sleep before the next get-up or 2 h in total (a bathroom trip).
+    // Lying still in bed in the morning looks like sleep to the ring, so short spells after
+    // a get-up are treated as lying awake.
+    let nSt = 0;
+    for (let i = 0; i < run.recs.length; i++) {
+      const r = run.recs[i];
+      if (still(r)) { nSt++; continue; }
+      if (nSt * STEP_S < GETUP_AFTER_S || !getUp(r)) continue;
+      let after = 0, j = i + 1;
+      while (j < run.recs.length && !still(run.recs[j])) j++;          // rest of this get-up spell
+      for (; j < run.recs.length && !getUp(run.recs[j]); j++) if (still(run.recs[j])) after++;
+      const rest = run.recs.slice(i + 1).filter(still).length;          // all sleep left after it
+      if (after * STEP_S < 60 * MIN && rest * STEP_S < 120 * MIN) {
+        run.recs.length = i;
+        while (run.recs.length && !still(run.recs[run.recs.length - 1])) run.recs.pop();
+        break;
+      }
+    }
     const lastAwake = run.recs.findLastIndex(r => !still(r));
     if (lastAwake > 0 && run.recs.length - 1 - lastAwake < 20 / 6) {
       run.recs.length = lastAwake;

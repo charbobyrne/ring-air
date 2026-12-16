@@ -202,7 +202,7 @@ export function readiness(nights, i) {
   }
   if (n.temp != null && b.temp.ready) {
     const dev = n.temp - b.temp.median;
-    parts.push({ key: 'temp', label: 'Skin temp', value: dev, unit: '°C', usual: 0, dev, pts: -Math.round(clamp((Math.abs(dev) - 0.2) / 0.6, 0, 1) * 10) });
+    parts.push({ key: 'temp', label: 'Skin temp', value: dev, unit: '°C' /* shown in °F by the app */, usual: 0, dev, pts: -Math.round(clamp((Math.abs(dev) - 0.2) / 0.6, 0, 1) * 10) });
   }
   const h = n.asleepMs / 3600e3;
   parts.push({ key: 'sleep', label: 'Sleep', value: h, unit: 'h', usual: b.asleepMs.ready ? b.asleepMs.median / 3600e3 : null,
@@ -250,7 +250,7 @@ export function insights(nights, days) {
     const i = nights.indexOf(ln);
     const bt = baselineFor(nights, i, 'temp');
     if (ln.temp != null && bt.ready && Math.abs(ln.temp - bt.median) >= 0.5)
-      out.push({ tone: 'notice', text: `Skin temperature was ${(ln.temp - bt.median).toFixed(1)} °C ${ln.temp > bt.median ? 'above' : 'below'} your usual last night. Room temperature, alcohol or a cold coming on can all do this.`, link: 'sleep' });
+      out.push({ tone: 'notice', text: `Skin temperature was ${(Math.abs(ln.temp - bt.median) * 1.8).toFixed(1)} °F ${ln.temp > bt.median ? 'above' : 'below'} your usual last night. Room temperature, alcohol or a cold coming on can all do this.`, link: 'sleep' });
     if (ln.asleepMs < 6 * 3600e3) out.push({ tone: 'notice', text: `You slept ${fmtH(ln.asleepMs)} last night, under 6 hours.`, link: 'sleep' });
   }
   const recent = found.slice(-7);

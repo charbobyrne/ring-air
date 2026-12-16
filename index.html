@@ -114,7 +114,7 @@
   <dt>Newest index</dt><dd id="r-newest">–</dd>
 </dl>
 <div class="tablewrap"><table id="records" hidden>
-  <thead><tr><th>Index</th><th>Ring time</th><th>Real time*</th><th>HR</th><th>HRV</th><th>SpO2</th><th>Type</th><th>Skin max</th><th>Skin min</th><th>Activity</th><th>Steps</th><th>Stress</th></tr></thead>
+  <thead><tr><th>Index</th><th>Ring time</th><th>Real time*</th><th>HR</th><th>HRV</th><th>SpO2</th><th>Type</th><th>Skin max °F</th><th>Skin min °F</th><th>Activity</th><th>Steps</th><th>Stress</th></tr></thead>
   <tbody></tbody>
 </table></div>
 <p class="sub" id="realnote">*Real time = ring time corrected by the ring's clock error. Tap "Ring time (05)" to measure it.</p>
@@ -304,8 +304,9 @@ function showState(v, logIt) {
   const stateText = state === 0x03 ? 'Charging' : state === 0x00 ? 'On battery' : `0x${state.toString(16)}`;
   $('battery').textContent = `${battery}%`;
   $('charging').textContent = stateText;
-  $('temp').textContent = `${temp} °C`;
-  if (logIt) log(`Battery ${battery}%, ${stateText}, ${temp} °C`);
+  const tempF = Math.round(temp * 9 / 5 + 32);
+  $('temp').textContent = `${tempF} °F`;
+  if (logIt) log(`Battery ${battery}%, ${stateText}, ${tempF} °F`);
 }
 
 let liveMode = 'off';
@@ -499,7 +500,7 @@ function addRecord(d) {
   const { idx, ringT: t } = r;
   lastRecordIndex = idx;
   const dash = x => x == null ? '–' : x;
-  const f = x => x == null ? '–' : x.toFixed(2);
+  const f = x => x == null ? '–' : (x * 9 / 5 + 32).toFixed(1); // °C stored, °F shown
   const cells = [idx, new Date(t * 1000).toLocaleString(), realTime(t, idx), dash(r.hr), dash(r.hrv),
     dash(r.spo2), TYPES[r.type] || r.type, f(r.skinMax), f(r.skinMin), r.activity, r.steps, dash(r.stress)];
   const tr = document.createElement('tr');
@@ -724,17 +725,19 @@ async function renderDashboard() {
     tile('Heart rate', latest('hr'), 'hr', 'bpm') +
     tile('HRV', latest('hrv'), 'hrv', 'ms') +
     tile('SpO2', latest('spo2'), 'spo2', '%') +
-    tile('Skin temp', latest('skinMax'), 'skinMax', '°C', 1) +
+    tile('Skin temp', latest('skinMaxF'), 'skinMaxF', '°F', 1) +
     `<div class="tile"><div class="v">${stepsToday}</div><div class="l">Steps today</div><div class="s">${recs.length ? `${recs.length} records saved` : 'no records yet'}</div></div>`;
 
   const charts = $('charts');
   charts.innerHTML = '';
   if (!recs.length) { charts.innerHTML = '<p class="sub">No saved data yet. Wear the ring, then connect and tap Sync.</p>'; return; }
   const pts = k => win.filter(r => r[k] != null).map(r => ({ t: r.realT * 1000, v: r[k] }));
+  // Skin temperature is stored in °C (as the ring reports it) and shown in °F.
+  for (const r of recs) r.skinMaxF = r.skinMax == null ? null : r.skinMax * 9 / 5 + 32;
   lineChart(charts, 'Heart rate', 'bpm', pts('hr'), from, now, 0);
   lineChart(charts, 'Heart rate variability', 'ms', pts('hrv'), from, now, 0);
   lineChart(charts, 'Blood oxygen (SpO2)', '%', pts('spo2'), from, now, 0);
-  lineChart(charts, 'Skin temperature', '°C', pts('skinMax'), from, now, 1);
+  lineChart(charts, 'Skin temperature', '°F', pts('skinMaxF'), from, now, 1);
   stepsChart(charts, win, from, now);
 }
 
@@ -858,9 +861,9 @@ async function exportCsv() {
   if (!name) { $('syncStatus').textContent = 'Nothing saved yet.'; return; }
   const recs = (await dbAll(name)).sort((a, b) => a.idx - b.idx);
   if (!recs.length) { $('syncStatus').textContent = 'Nothing saved yet.'; return; }
-  const cols = ['idx', 'realTime', 'ringTime', 'hr', 'hrv', 'spo2', 'type', 'skinMax', 'skinMin', 'activity', 'steps', 'stress', 'raw'];
+  const cols = ['idx', 'realTime', 'ringTime', 'hr', 'hrv', 'spo2', 'type', 'skinMaxF', 'skinMinF', 'activity', 'steps', 'stress', 'raw'];
   const iso = s => s == null ? '' : new Date(s * 1000).toISOString();
-  const lines = [cols.join(',')].concat(recs.map(r => [r.idx, iso(r.realT), iso(r.ringT), r.hr, r.hrv, r.spo2, r.type, r.skinMax, r.skinMin, r.activity, r.steps, r.stress, r.raw]
+  const lines = [cols.join(',')].concat(recs.map(r => [r.idx, iso(r.realT), iso(r.ringT), r.hr, r.hrv, r.spo2, r.type, r.skinMax == null ? null : +(r.skinMax * 9 / 5 + 32).toFixed(2), r.skinMin == null ? null : +(r.skinMin * 9 / 5 + 32).toFixed(2), r.activity, r.steps, r.stress, r.raw]
     .map(v => v == null ? '' : String(v)).join(',')));
   const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
   const a = document.createElement('a');

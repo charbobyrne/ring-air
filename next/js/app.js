@@ -144,7 +144,10 @@ function confirmSheet(title, body, yes = 'Confirm') {
   });
 }
 const fmtH = M.fmtH;
-const fmtDev = d => Math.abs(d) < 0.05 ? '0.0 °C' : `${d > 0 ? '+' : '−'}${Math.abs(d).toFixed(1)} °C`;
+// Temperatures are stored and analysed in °C (as the ring reports them) and shown in °F.
+const toF = c => c * 9 / 5 + 32;          // a reading
+const dF = c => c * 1.8;                  // a difference
+const fmtDev = d => Math.abs(dF(d)) < 0.05 ? '0.0 °F' : `${d > 0 ? '+' : '−'}${Math.abs(dF(d)).toFixed(1)} °F`;
 const r0 = v => v == null ? '–' : Math.round(v);
 const icon = {
   moon: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14.5A7.5 7.5 0 0 1 9.5 5a7.5 7.5 0 1 0 9.5 9.5z"/></svg>',
@@ -156,7 +159,7 @@ const icon = {
 // Map a z-score to a minibar position (−3…+3 SD across the bar; usual = ±1 SD).
 const zPos = z => `${Math.max(2, Math.min(98, 50 + z / 3 * 50))}%`;
 function wordFor(p) {
-  if (p.key === 'temp') { const a = Math.abs(p.dev); return a < 0.3 ? ['in range', ''] : [`${p.dev > 0 ? '+' : '−'}${a.toFixed(1)} °C`, 'notice']; }
+  if (p.key === 'temp') { const a = Math.abs(p.dev); return a < 0.3 ? ['in range', ''] : [`${p.dev > 0 ? '+' : '−'}${dF(a).toFixed(1)} °F`, 'notice']; }
   if (p.key === 'sleep') return p.value >= 7 ? ['solid', 'good'] : p.value >= 6 ? ['a bit short', ''] : ['short', 'notice'];
   const z = p.key === 'rhr' ? -p.z : p.z;
   return z >= 1 ? [p.key === 'rhr' ? 'lower than usual' : 'above usual', 'good'] : z <= -1 ? [p.key === 'rhr' ? 'higher than usual' : 'below usual', 'notice'] : ['in range', ''];
@@ -299,7 +302,7 @@ function howSheet() {
     <div class="formula">HRV        ±20  log-scaled, vs your 28-night median (in SDs)
 Resting HR ±15  lowest 30-min average while asleep, vs usual
            (differences under half an SD count as 0)
-Skin temp  0…−10  only if it moved more than 0.2 °C from usual
+Skin temp  0…−10  only if it moved more than 0.4 °F from usual
 Sleep      −15…+7  vs a 7-hour reference
 
 Primed ≥ 80 · Steady 60–79 · Ease off &lt; 60</div>
@@ -348,7 +351,7 @@ function renderSleep() {
       <div class="stat"><div class="v">${n.awakenings}</div><div class="l">Wake-ups</div><div class="d">${fmtH(n.inBedMs - n.asleepMs)} awake</div></div>
       <div class="stat"><div class="v">${r0(n.rhr)}<small>bpm</small></div><div class="l">Resting HR</div><div class="d">${vs(n.rhr, bR, 'bpm')}</div></div>
       <div class="stat"><div class="v">${r0(n.hrv)}<small>ms</small></div><div class="l">HRV</div><div class="d">${vs(n.hrv, bH, 'ms', x => Math.round(Math.exp(x)))}</div></div>
-      <div class="stat"><div class="v">${n.temp != null && bT.ready ? fmtDev(n.temp - bT.median).replace(' °C', '') : n.temp != null ? n.temp.toFixed(1) : '–'}<small>°C</small></div><div class="l">Skin temp</div><div class="d">${bT.ready ? 'vs your usual' : 'absolute; baseline building'}</div></div>
+      <div class="stat"><div class="v">${n.temp != null && bT.ready ? fmtDev(n.temp - bT.median).replace(' °F', '') : n.temp != null ? toF(n.temp).toFixed(1) : '–'}<small>°F</small></div><div class="l">Skin temp</div><div class="d">${bT.ready ? 'vs your usual' : 'absolute; baseline building'}</div></div>
       <div class="stat"><div class="v">${n.spo2 ?? '–'}<small>${n.spo2 != null ? '%' : ''}</small></div><div class="l">SpO2 average</div><div class="d">${n.spo2Min != null ? `lowest ${n.spo2Min}%` : 'no readings'}</div></div>
     </div>`));
     if (n.coverage < 0.9) wrap.appendChild(node(`<div class="card insight"><div class="ic">${icon.eye}</div><p>The ring was worn for ${Math.round(n.coverage * 100)}% of this night, so some numbers are less certain.</p></div>`));
@@ -408,9 +411,9 @@ function renderTrends() {
 
   // Skin temperature deviation
   const bT = M.baselineFor(S.nights, latestI + 1, 'temp');
-  const temp = bT.ready ? nightsIn.filter(({ n }) => n.temp != null).map(({ n }) => ({ t: mid(n), v: +(n.temp - bT.median).toFixed(2) })) : [];
-  card('Skin temperature', temp.length ? fmtDev(temp[temp.length - 1].v).replace(' °C', ' <small>°C</small>') : '–',
-    temp.length >= 2 ? C.lineChart({ points: temp, from, to, band: { lo: -bT.sd, hi: bT.sd }, span: [-0.5, 0.5], gapMs: gap, digits: 1, dots: S.trendDays <= 30, aria: 'Nightly skin temperature compared with your usual', fmtTip: p => `<b>${p.v >= 0 ? '+' : ''}${p.v.toFixed(1)}</b> °C vs usual · ${C.fmtDay(p.t)}` }) : empty('Shown as a difference from your usual once 5 nights exist.'),
+  const temp = bT.ready ? nightsIn.filter(({ n }) => n.temp != null).map(({ n }) => ({ t: mid(n), v: +dF(n.temp - bT.median).toFixed(2) })) : [];
+  card('Skin temperature', temp.length ? fmtDev(temp[temp.length - 1].v / 1.8).replace(' °F', ' <small>°F</small>') : '–',
+    temp.length >= 2 ? C.lineChart({ points: temp, from, to, band: { lo: -dF(bT.sd), hi: dF(bT.sd) }, span: [-0.9, 0.9], gapMs: gap, digits: 1, dots: S.trendDays <= 30, aria: 'Nightly skin temperature compared with your usual', fmtTip: p => `<b>${p.v >= 0 ? '+' : ''}${p.v.toFixed(1)}</b> °F vs usual · ${C.fmtDay(p.t)}` }) : empty('Shown as a difference from your usual once 5 nights exist.'),
     null, 'Difference from your usual overnight skin temperature. Room temperature and bedding affect it.');
 
   // Sleep duration
@@ -512,7 +515,7 @@ function renderRing() {
   const wrap = node('<div class="stack"></div>'); el.appendChild(wrap);
   const st = ring.state;
   const conn = node(h`<div class="card"><div class="head"><h2>${esc(ring.name || S.name || 'Your ring')}</h2><span class="word ${ring.connected ? 'good' : ''}">${ring.connected ? 'connected' : 'not connected'}</span></div>
-    ${ring.connected && st ? `<div class="stats" style="margin-bottom:14px"><div class="stat"><div class="v">${st.battery}<small>%</small></div><div class="l">Battery${st.charging ? ' · charging' : ''}</div></div><div class="stat"><div class="v">${st.temp}<small>°C</small></div><div class="l">Ring temperature</div></div></div>` : ''}
+    ${ring.connected && st ? `<div class="stats" style="margin-bottom:14px"><div class="stat"><div class="v">${st.battery}<small>%</small></div><div class="l">Battery${st.charging ? ' · charging' : ''}</div></div><div class="stat"><div class="v">${Math.round(toF(st.temp))}<small>°F</small></div><div class="l">Ring temperature</div></div></div>` : ''}
     <div class="btn-row">${ring.connected ? '<button class="btn" data-a="sync">Sync now</button><button class="btn ghost" data-a="disconnect">Disconnect</button>' : '<button class="btn" data-a="connect">Connect &amp; sync</button>'}</div>
     ${!ring.available ? '<p class="faint" style="font-size:.82rem;margin:12px 0 0">This browser has no Web Bluetooth. On iPhone use Bluefy; on a computer use Chrome or Edge.</p>' : ''}
   </div>`);
@@ -630,9 +633,9 @@ async function restore(file) {
 }
 async function exportCsv() {
   if (!S.recs.length) { toast('Nothing to export yet.'); return; }
-  const cols = ['idx', 'realTime', 'ringTime', 'worn', 'hr', 'hrv', 'spo2', 'type', 'skinMax', 'skinMin', 'activity', 'steps', 'stress', 'raw'];
+  const cols = ['idx', 'realTime', 'ringTime', 'worn', 'hr', 'hrv', 'spo2', 'type', 'skinMaxF', 'skinMinF', 'activity', 'steps', 'stress', 'raw'];
   const iso = s => s == null ? '' : new Date(s * 1000).toISOString();
-  const lines = [cols.join(',')].concat(S.recs.map(r => [r.idx, iso(r.realT), iso(r.ringT), r.worn, r.hr, r.hrv, r.spo2, `${r.type} ${TYPES[r.type] || ''}`.trim(), r.skinMax, r.skinMin, r.activity, r.steps, r.stress, r.raw]
+  const lines = [cols.join(',')].concat(S.recs.map(r => [r.idx, iso(r.realT), iso(r.ringT), r.worn, r.hr, r.hrv, r.spo2, `${r.type} ${TYPES[r.type] || ''}`.trim(), r.skinMax == null ? null : +toF(r.skinMax).toFixed(2), r.skinMin == null ? null : +toF(r.skinMin).toFixed(2), r.activity, r.steps, r.stress, r.raw]
     .map(v => v == null ? '' : String(v).includes(',') ? `"${v}"` : String(v)).join(',')));
   download(`${S.demo ? 'demo' : S.name}-${new Date().toISOString().slice(0, 10)}.csv`, lines.join('\n'), 'text/csv');
 }

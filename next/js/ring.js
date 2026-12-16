@@ -111,7 +111,7 @@ export class Ring extends EventTarget {
   _handleState(v) {
     const s = P.decodeState(v);
     if (!s) return false;
-    if (!this.state || s.raw !== this.state.raw) log(`State ${s.raw}: battery ${s.battery}%, ${s.charging ? 'charging' : 'on battery'}, ${s.temp} °C`);
+    if (!this.state || s.raw !== this.state.raw) log(`State ${s.raw}: battery ${s.battery}%, ${s.charging ? 'charging' : 'on battery'}, ${Math.round(s.temp * 9 / 5 + 32)} °F`);
     this.state = s; this.lastStateAt = Date.now();
     this._emit('state', s);
     return true;
